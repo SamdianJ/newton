@@ -19,6 +19,7 @@ from newton._src.geometry import GeoType
 from newton._src.solvers.monolithic.actors import ActorTable
 from newton._src.solvers.monolithic.contact_pipeline import _SpatialContactObjective
 from newton._src.solvers.monolithic.contact_sampling import ContactSamples
+from newton._src.solvers.monolithic.contact_smoothing import ALIGNMENT_POLICIES
 from newton._src.solvers.monolithic.contact_spatial import _ContactSpatial
 from newton._src.solvers.monolithic.linear import MonolithicLinearWorkspace
 from newton._src.solvers.monolithic.linear_types import MonolithicLinearCapacities, MonolithicLinearGeneration
@@ -502,28 +503,45 @@ class TestMaterialContactDerivatives(unittest.TestCase):
 
 class TestMaterialContactStep(unittest.TestCase):
     def test_cloth_plane_step(self):
-        """Converge a penetrated standalone cloth and publish the integrated plane force."""
-        m, _, _, cloth, cable = scene()
-        solver = SolverMonolithic(
-            m,
-            cloth_inputs=cloth,
-            cable_inputs=cable,
-            friction_velocity_scale=0.1,
-            contact_stiffness=100,
-            friction_coefficient=0,
-            normal_smoothing=1e-5,
-        )
-        a, b = solver.create_state(dt=0.001), solver.create_state(dt=0.001)
-        solver.step(a, b, solver.create_control(), dt=0.001)
-        self.assertTrue(solver._last_stats.converged, solver._last_stats.failure_reason)
-        force = solver.get_contact_forces(b)
-        gap = b.particle_q.numpy()[:, 2].mean() - 0.005 - m.shape_margin.numpy()[0]
-        np.testing.assert_allclose(force.particle_force.sum(axis=0), (0, 0, -100 * 0.5 * gap), atol=1e-10)
-        self.assertTrue(force.force_valid)
+        """Converge a penetrated standalone cloth and publish the integrated plane force.
+
+        Cloth is sampled from both sides, so the side turned away from the plane penetrates it facing its way: no
+        policy takes that for a crossing, and none lets that side carry a load."""
+        for policy in ALIGNMENT_POLICIES:
+            for precision in ("fp32", "fp64"):
+                with self.subTest(policy=policy, precision=precision):
+                    m, _, _, cloth, cable = scene()
+                    solver = SolverMonolithic(
+                        m,
+                        cloth_inputs=cloth,
+                        cable_inputs=cable,
+                        friction_velocity_scale=0.1,
+                        contact_stiffness=100,
+                        friction_coefficient=0,
+                        normal_smoothing=1e-5,
+                        alignment_policy=policy,
+                        precision=precision,
+                    )
+                    a, b = solver.create_state(dt=0.001), solver.create_state(dt=0.001)
+                    solver.step(a, b, solver.create_control(), dt=0.001)
+                    self.assertTrue(solver._last_stats.converged, solver._last_stats.failure_reason)
+                    force = solver.get_contact_forces(b)
+                    gap = b.particle_q.numpy()[:, 2].mean() - 0.005 - m.shape_margin.numpy()[0]
+                    np.testing.assert_allclose(
+                        force.particle_force.sum(axis=0),
+                        (0, 0, -100 * 0.5 * gap),
+                        atol=1e-10 if precision == "fp64" else 1e-6,
+                    )
+                    self.assertTrue(force.force_valid)
 
     def test_cable_step(self):
         """Converge coupled cable contact with a free spin mode and a rigid endpoint."""
-        solver = contact_solver(cable=True, body=True, mu=0.4)
+        for policy in ("guard", "projected"):
+            with self.subTest(policy=policy):
+                self.check_cable_step(policy)
+
+    def check_cable_step(self, policy):
+        solver = contact_solver(cable=True, body=True, mu=0.4, alignment_policy=policy)
         a, b = solver.create_state(dt=0.001), solver.create_state(dt=0.001)
         control = solver.create_control()
         for _ in range(3):

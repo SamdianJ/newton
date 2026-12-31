@@ -379,6 +379,27 @@ smoothing biases the field; these model errors are not convergence allowances
 and need separate task qualification. The production robot recipes use
 ``"mask"``.
 
+Under ``"guard"`` a sample's force is its share of the source surface times the
+stiffness and its depth, whatever way the surface faces; ``"mask"`` and
+``"frozen"`` leave out samples that face away from the target. The vertical wall
+of a punch pressed into a flat target then carries load too, in proportion to
+depth over radius, and an inclined face more than the area it covers.
+Experimental ``alignment_policy="projected"`` multiplies the normal and
+friction force and the energy of each sample by the share of its area that faces
+the target, ``max(0, -a)``, with ``a`` the unit dot product of the sample's
+surface normal and the target's distance gradient. On a flat target the normal
+force is then the stiffness times the overlap volume, for a closed source surface
+of one stiffness, up to its sampling and to ``normal_smoothing``. The weight is
+taken at the physical step start and kept through the step like that of
+``"frozen"``, so it lags a turning surface by up to one step, and a loaded sample
+that started the step where the target's field was undefined or uncertified fails
+the step. Rigid, link and tet surfaces reject a crossing as under ``"guard"``.
+Cloth is sampled from both sides, and the side turned away from a target
+penetrates it facing its way without a crossing: cloth and cable samples have the
+weight without that check. Mesh targets require a bound C2 smooth SDF, and
+``box_smoothing`` and ``alignment_smoothing`` are refused. The policy belongs to
+the configuration and checkpoint identity.
+
 A step converges when every residual row lies within its own tolerance: the
 largest of an absolute target (1e-11 N for force rows, 1e-13 N m for torque
 rows), a relative tolerance times the largest residual of the same block and
@@ -398,14 +419,14 @@ the step rather than of the strain. The tet stress is formed from ``F - I``;
 in an element that is turned or strongly deformed its terms are of the size of
 ``F - I`` and cancel to a small stress, so the magnitude also counts the size
 of each term. Contact rows use the absolute value of their summed contact
-residual under ``"guard"`` and ``"mask"``; under ``"frozen"`` they use
-first-order operation magnitudes of the contact evaluation (geometry, weight,
-normal penalty and friction) with the stored step-start weight, which exclude
-the error of generating that weight, smoothing bias and lag. Every producer
-supplies these magnitudes in physical units without machine epsilon; the
-criterion alone applies the factor. A row whose rounding magnitude is not finite never passes. Rows
-are never pooled into a norm, so a small local load is resolved regardless of
-model size. ``Stats.convergence_ratio*`` report each block's largest
+residual under ``"guard"`` and ``"mask"``; under ``"frozen"`` and
+``"projected"`` they use first-order operation magnitudes of the contact
+evaluation (geometry, weight, normal penalty and friction) with the stored
+step-start weight, which exclude the error of generating that weight, smoothing
+bias and lag. Every producer supplies these magnitudes in physical units without
+machine epsilon; the criterion alone applies the factor. A row whose rounding
+magnitude is not finite never passes. Rows are never pooled into a norm, so a
+small local load is resolved regardless of model size. ``Stats.convergence_ratio*`` report each block's largest
 residual-to-tolerance ratio, and ``Stats.variational["convergence_groups"]``
 counts the rows that passed only within their rounding allowance.
 

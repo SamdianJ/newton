@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 
+from .contact_smoothing import ALIGNMENT_POLICIES
 from .contact_stiffness import default_stiffness, stiffness_value
 from .preconditioner_api import DEFAULT_METHOD, parse_preconditioner
 from .solver_types import MassMode, MaterialModel, PCGMode, Precision
@@ -114,7 +115,7 @@ class MonolithicConfig:
             raise ValueError("Invalid spatial candidate capacity")
         if self.publish_policy not in ("strict", "last_accepted", "current_iterate"):
             raise ValueError("Unknown coupled publication policy")
-        if self.alignment_policy not in ("guard", "mask", "frozen"):
+        if self.alignment_policy not in ALIGNMENT_POLICIES:
             raise ValueError("Unknown contact alignment policy")
         if (self.box_smoothing > 0 or self.alignment_smoothing > 0) and self.alignment_policy != "frozen":
             raise ValueError("Contact smoothing requires frozen orientation")

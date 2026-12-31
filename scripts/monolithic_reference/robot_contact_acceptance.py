@@ -262,7 +262,8 @@ class RobotContactRecorder:
             work += float(np.sum(friction * slide))
             slip_max = max(slip_max, float(np.linalg.norm(slip, axis=1).max(initial=0)))
             omitted = b.omitted.numpy()[:n]
-            active = np.any(omitted[:, 2:] > 0, axis=1)
+            # Omitted whole; a sample of a smaller weight carries its load.
+            active = np.any(omitted[:, 2:] > 0, axis=1) & (b.response.orientation.numpy()[:n] == 0)
             keys.extend(ids[active].tolist())
             omitted_sum += omitted.sum(axis=0)
             masked_penetration = max(masked_penetration, float(np.maximum(-gap[active], 0).max(initial=0)))

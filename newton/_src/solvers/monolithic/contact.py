@@ -19,22 +19,27 @@ import warp as wp
 from ...geometry import GeoType, ShapeFlags
 from ...geometry.sdf_texture import TextureSDFData
 from .actors import rotation_groups
-from .contact_roundoff import friction_magnitude, frozen_weight_magnitude, normal_magnitude
+from .contact_roundoff import (
+    friction_magnitude,
+    frozen_weight_magnitude,
+    normal_magnitude,
+    projected_weight_magnitude,
+)
 from .contact_sampling import ContactSamples, _canonical_shapes, _checked_contact_capacity
-from .contact_smoothing import orientation_weight
+from .contact_smoothing import ALIGNMENT_POLICIES, WEIGHTED_POLICIES, orientation_weight, projected_weight
 from .linear_types import MonolithicLinearLayout
 from .numeric_parameters import sample_value, scalar_value
 from .smooth_sdf import _sdf_type
 
 wp.set_module_options({"enable_backward": False})
 
-#: ``alignment_policy="guard"`` rejects a penetrating sample as a crossing when the unit dot product of its
-#: own surface normal and the target's distance gradient exceeds this value, that is when the nearest
-#: target surface faces within 57 degrees of the sample's own direction. Samples at or below it, such as
-#: one beside a target edge or on the wall next to an indenting edge, keep the contact law unchanged.
-#: The value lies between two products that common geometry gives exactly. It is above 0.5 (faces at 60
-#: degrees, as between a capsule's facets and a box face), where rounding would decide. It is below
-#: 1/sqrt(3) = 0.577, the product of each face at a box corner with a surface the corner points at: a
+#: ``alignment_policy="guard"`` (and ``"projected"``) rejects a penetrating sample of a closed surface as a
+#: crossing when the unit dot product of its own surface normal and the target's distance gradient exceeds
+#: this value, that is when the nearest target surface faces within 57 degrees of the sample's own direction.
+#: Samples at or below it, such as one beside a target edge or on the wall next to an indenting edge, keep the
+#: contact law unchanged. The value lies between two products that common geometry gives exactly. It is above
+#: 0.5 (faces at 60 degrees, as between a capsule's facets and a box face), where rounding would decide. It is
+#: below 1/sqrt(3) = 0.577, the product of each face at a box corner with a surface the corner points at: a
 #: corner pushed past the mid-plane of a thin target is still a crossing.
 GUARD_ALIGNMENT = 0.55
 
@@ -43,6 +48,16 @@ GUARD_ALIGNMENT = 0.55
 def _crossing(soft_normal: Any, gradient: Any):
     """Whether a penetrating sample's nearest target surface faces the sample's own way (see ``GUARD_ALIGNMENT``)."""
     return wp.dot(soft_normal, gradient) > type(gradient[0])(GUARD_ALIGNMENT) * wp.length(gradient)
+
+
+# Codes of the policies in the kernels: their positions in ``ALIGNMENT_POLICIES`` (see also ``material_alignment``).
+_FROZEN, _PROJECTED = (ALIGNMENT_POLICIES.index(name) for name in WEIGHTED_POLICIES)
+
+
+@wp.func
+def _guarded(alignment: int):
+    """Whether the policy rejects a crossing (``_crossing``)."""
+    return alignment == 0 or alignment == _PROJECTED
 
 
 class ContactStatus(enum.IntEnum):
@@ -167,7 +182,7 @@ def _reset_flags(flags: wp.array[int]):
 
 
 @wp.kernel
-def _freeze_orientation(geometry: Any, width: Any, eps: Any, count: wp.array[int]):
+def _freeze_orientation(geometry: Any, width: Any, eps: Any, count: wp.array[int], alignment: int):
     i = wp.tid()
     if i >= count[0]:
         return
@@ -181,11 +196,17 @@ def _freeze_orientation(geometry: Any, width: Any, eps: Any, count: wp.array[int
         coefficient = wp.where(a <= type(width)(0.0), type(width)(1.0), type(width)(0.0))
         if width > type(width)(0.0):
             coefficient, _derivative = orientation_weight(a, width)
+        if alignment >= _PROJECTED:
+            coefficient = projected_weight(a)
     geometry.orientation[i] = coefficient
     if coefficient >= type(width)(0.0):
         magnitude, condition = frozen_weight_magnitude(
             gradient, geometry.soft_normal[i], width, geometry.gradient_magnitude[i], geometry.normal_magnitude[i], eps
         )
+        if alignment >= _PROJECTED:
+            magnitude, condition = projected_weight_magnitude(
+                gradient, geometry.soft_normal[i], geometry.gradient_magnitude[i], geometry.normal_magnitude[i], eps
+            )
         geometry.orientation_magnitude[i] = magnitude
         geometry.orientation_condition[i] = condition
     else:
@@ -214,7 +235,7 @@ def _validate_start(
         if geometry.uncertified[key] != 0:
             _failure(flags, key, 5)
         if wp.length(g) == type(radius)(0.0) or (
-            alignment_mask == 0 and gap < type(radius)(0.0) and _crossing(geometry.soft_normal[key], g)
+            _guarded(alignment_mask) and gap < type(radius)(0.0) and _crossing(geometry.soft_normal[key], g)
         ):
             _failure(flags, key, 2)
 
@@ -321,7 +342,7 @@ def _law(
         load = type(radius)(0.0)
     if load_normal > type(radius)(0.0) or load > type(radius)(0.0):
         if current.uncertified[key] != 0 or (
-            start.uncertified[key] != 0 and (load > type(radius)(0.0) or alignment_mask == 2)
+            start.uncertified[key] != 0 and (load > type(radius)(0.0) or alignment_mask >= _FROZEN)
         ):
             _failure(flags, output_key, 5)
             return
@@ -330,7 +351,7 @@ def _law(
         ):
             _failure(flags, output_key, 2)
             return
-        if alignment_mask == 0 and gap < type(radius)(0.0) and _crossing(current.soft_normal[key], g):
+        if _guarded(alignment_mask) and gap < type(radius)(0.0) and _crossing(current.soft_normal[key], g):
             _failure(flags, output_key, 2)
             return
     n = type(current.y[0])(0.0)
@@ -367,7 +388,7 @@ def _law(
     ):
         _failure(flags, output_key, 1)
         return
-    if alignment_mask == 2:
+    if alignment_mask >= _FROZEN:
         weight = start.orientation[key]
         if weight < type(radius)(0.0):
             if load_normal > type(radius)(0.0) or load > type(radius)(0.0):
@@ -595,7 +616,7 @@ class ContactObjective:
         self.vector = wp.vec3d if dtype == wp.float64 else wp.vec3
         self.matrix = wp.mat33d if dtype == wp.float64 else wp.mat33
         self.transform = wp.transformd if dtype == wp.float64 else wp.transform
-        if alignment_policy not in ("guard", "mask", "frozen"):
+        if alignment_policy not in ALIGNMENT_POLICIES:
             raise ValueError("Unknown contact alignment policy")
         self.alignment_policy = alignment_policy
         self._alignment_policy = alignment_policy
@@ -875,8 +896,8 @@ class ContactObjective:
         # selection, the remaining normal penalty is a true potential.
         self.conservative_energy = count == 0 or (
             not self.friction_active
-            and alignment_policy in ("guard", "frozen")
-            and (_materials is None or samples.material_start == samples.count or alignment_policy == "frozen")
+            and alignment_policy != "mask"
+            and (_materials is None or samples.material_start == samples.count or alignment_policy in WEIGHTED_POLICIES)
         )
         self.table = table if table is not None else wp.empty(0, dtype=TextureSDFData, device=model.device)
         self.smooth_sdf = smooth_sdf
@@ -921,11 +942,14 @@ class ContactObjective:
         # Only queried shapes are targets: particle-flagged shapes without tet triangles are never evaluated.
         queried = shapes if particle_targets else np.empty(0, dtype=np.int32)
         targets = queried if samples is None else np.union1d(queried, np.asarray(samples.targets_used, dtype=np.int32))
-        if alignment_policy == "frozen":
+        if alignment_policy in WEIGHTED_POLICIES:
             for target in targets[np.isin(v["shape_type"][targets], [int(GeoType.MESH), int(GeoType.CONVEX_MESH)])]:
                 index = int(v["_shape_sdf_index"][target])
                 if smooth_sdf is None or smooth_sdf.fields[index].representation != "c2-bspline":
-                    raise ValueError("Frozen mesh orientation requires bound C2 SDF")
+                    raise ValueError(
+                        f'alignment_policy="{alignment_policy}" with mesh shape {target} requires a bound C2 SDF'
+                        " (smooth_sdf=build_smooth_sdf(model))"
+                    )
         box_targets = targets[v["shape_type"][targets] == GeoType.BOX]
         if box_smoothing and len(box_targets) and box_smoothing * math.log(6) >= np.min(v["shape_scale"][box_targets]):
             raise ValueError("BOX smoothing must retain an interior")

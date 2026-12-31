@@ -35,6 +35,7 @@ from .contact_actor import (
 from .contact_pool import ORDER_FLAG, _ContactPool, _ContactRows, _pool_types
 from .contact_roundoff import _abs_vector
 from .contact_sampling import _shared_prefix
+from .contact_smoothing import ALIGNMENT_POLICIES, WEIGHTED_POLICIES, material_alignment
 from .segment_graph import _SegmentGraphCache
 
 wp.set_module_options({"enable_backward": False})
@@ -1150,14 +1151,16 @@ class _ContactBatch:
                 False,
                 self.pool.candidates.count,
                 self.dtype(c.box_smoothing),
-                c._alignment_policy == "frozen",
+                c._alignment_policy in WEIGHTED_POLICIES,
             ],
             device=self.device,
         )
 
     def _stage(self, state, mode, dt, *, begin, selection=None):
         c, out = self.contact, self.pool.candidates
-        alignment = 2 if c._alignment_policy == "frozen" else int(mode == 4 or c._alignment_policy == "mask")
+        alignment = ALIGNMENT_POLICIES.index(c._alignment_policy)
+        if mode == 4:
+            alignment = material_alignment(c._alignment_policy)
         wp.launch(_reset_flags, 1, [self._flags], device=self.device)
         wp.launch(
             _load_contact_chunk,
@@ -1198,7 +1201,7 @@ class _ContactBatch:
                 ],
                 device=self.device,
             )
-            if alignment == 2:
+            if c._alignment_policy in WEIGHTED_POLICIES:
                 wp.launch(
                     _freeze_orientation,
                     self.batch_capacity,
@@ -1207,6 +1210,7 @@ class _ContactBatch:
                         self.dtype(c.alignment_smoothing),
                         self.dtype(np.finfo(c.numpy_dtype).eps),
                         out.count,
+                        alignment,
                     ],
                     device=self.device,
                 )

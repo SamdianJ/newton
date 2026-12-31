@@ -186,6 +186,29 @@ def mesh_geometry_magnitude(field: Any, point: Any, point_magnitude: Any):
 
 
 @wp.func
+def _alignment_magnitude(g: Any, ns: Any, gradient_magnitude: Any, source_magnitude: Any):
+    """Alignment a = ns . g / |g| of a nonzero gradient, its magnitude A_a [1] and |g|."""
+    n, length, an, _alength = _unit_magnitude(g, gradient_magnitude)
+    aa = wp.dot(_abs_vector(n), source_magnitude) + wp.dot(_abs_vector(ns), an)
+    aa += type(length)(3.0) * wp.dot(_abs_vector(ns), _abs_vector(n))
+    return wp.dot(ns, n), aa, length
+
+
+@wp.func
+def projected_weight_magnitude(g: Any, ns: Any, gradient_magnitude: Any, source_magnitude: Any, eps: Any):
+    """Return A_c [1] and conditioning for generating the projected-area weight max(0, -a).
+
+    The weight is continuous with slope at most one, so it takes the magnitude of ``a``, through a = 0 as well.
+    """
+    if wp.length(g) == type(eps)(0.0):
+        return type(eps)(wp.inf), type(eps)(wp.inf)
+    a, aa, length = _alignment_magnitude(g, ns, gradient_magnitude, source_magnitude)
+    if a > eps * aa:
+        aa = type(eps)(0.0)
+    return aa, eps * wp.length(gradient_magnitude) / length
+
+
+@wp.func
 def frozen_weight_magnitude(g: Any, ns: Any, eta: Any, gradient_magnitude: Any, source_magnitude: Any, eps: Any):
     """Return A_c [1] and conditioning for generating the step-start coefficient.
 
@@ -194,10 +217,7 @@ def frozen_weight_magnitude(g: Any, ns: Any, eta: Any, gradient_magnitude: Any, 
     """
     if wp.length(g) == type(eta)(0.0):
         return type(eta)(wp.inf), type(eta)(wp.inf)
-    n, length, an, _alength = _unit_magnitude(g, gradient_magnitude)
-    a = wp.dot(ns, n)
-    aa = wp.dot(_abs_vector(n), source_magnitude) + wp.dot(_abs_vector(ns), an)
-    aa += type(eta)(3.0) * wp.dot(_abs_vector(ns), _abs_vector(n))
+    a, aa, length = _alignment_magnitude(g, ns, gradient_magnitude, source_magnitude)
     condition = eps * wp.length(gradient_magnitude) / length
     if eta == type(eta)(0.0):
         if wp.abs(a) <= eps * aa:

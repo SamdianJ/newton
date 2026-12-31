@@ -128,12 +128,14 @@ def orientation(alignment, width):
     return (1 - t) ** 3 * (1 + 3 * t + 6 * t**2), -30 * t**2 * (1 - t) ** 2 / width
 
 
-def frozen_orientation(source_normal, gradient, width):
-    """Compute physical-step-start selection from normalized source/target normals."""
+def frozen_orientation(source_normal, gradient, width, projected=False):
+    """Physical-step-start selection, or with ``projected`` the facing share max(0, -a), from normalized normals."""
     ns, ng = np.linalg.norm(source_normal), np.linalg.norm(gradient)
     if ns == 0 or ng == 0:
         raise ValueError("Frozen orientation requires nonzero step-start normals")
     alignment = (source_normal @ gradient) / (ns * ng)
+    if projected:
+        return float(min(max(0.0, -alignment), 1.0))
     if width == 0:
         return float(alignment <= 0)
     return float(orientation(alignment, width)[0])
@@ -153,6 +155,7 @@ def frozen_local(
     a=1e-5,
     box_smoothing=0.0,
     alignment_smoothing=0.1,
+    projected=False,
 ):
     """Return E, residual, fitted tangent and physical-step-start weight.
 
@@ -161,7 +164,7 @@ def frozen_local(
     C-IE friction uses c_n*|grad(phi_current)| times its original load.
     """
     start_gradient = geometry(yn, kind, scale, box_smoothing=box_smoothing)[1]
-    weight = frozen_orientation(start_source_normal, start_gradient, alignment_smoothing)
+    weight = frozen_orientation(start_source_normal, start_gradient, alignment_smoothing, projected)
     phi, g, h = geometry(y, kind, scale, box_smoothing=box_smoothing)
     energy, residual, _, fitted = local(
         y,

@@ -15,8 +15,8 @@ part. For each pair (a, b), in the canonical shape order of the contact samples:
   ``sigma_j`` +1 on a's columns and -1 on b's and ``omega_j`` the world angular column of that end;
 - the step-start load is ``N = sum_s c_s lambda_s`` over the pair's samples in both directions, with
   ``lambda_s`` the C-IE normal load at the step-start geometry and ``c_s`` the weight the friction of that
-  sample carries (1 under ``"guard"``, 0 for a masked sample under ``"mask"``, ``w |g|`` under ``"frozen"``,
-  0 for an uncertified sample); the pair normal is the load-weighted mean of the world sample normals,
+  sample carries (1 under ``"guard"``, 0 for a masked sample under ``"mask"``, ``w |g|`` under ``"frozen"`` and
+  ``"projected"``, 0 for an uncertified sample); the pair normal is the load-weighted mean of the world sample normals,
   oriented from b to a, and the coherence ``kappa = |sum c lambda sigma n| / N`` lies in [0, 1].
 
 Separate contact patches of one pair merge into one load and one normal. Loads on opposite sides of a shape
@@ -43,6 +43,7 @@ from .contact_pipeline import _copy_pool_triplets, _reserve_pool_triplets
 from .contact_pool import _ContactPool, _pool_types
 from .contact_roundoff import _abs_vector, angular_friction_magnitude
 from .contact_sampling import _canonical_shapes
+from .contact_smoothing import ALIGNMENT_POLICIES
 from .floating import _left_jacobian_inverse
 from .reductions import SegmentedReduction
 from .rigid_pose import _rotation_step
@@ -152,8 +153,9 @@ def _angular_samples(
         # The mask selects the entire contact term with the step-start collider normal.
         if wp.dot(start.soft_normal[key], g) > zero:
             weight = zero
-    elif alignment == 2:
-        # Frozen orientation weighs friction by w |g|; a negative w is the undefined-normal sentinel.
+    elif alignment >= 2:
+        # A weight of the step start (``WEIGHTED_POLICIES``) weighs friction by w |g|; a negative w is the
+        # undefined-normal sentinel.
         weight = wp.max(start.orientation[key], zero) * length
     value = weight * load
     if value <= zero:
@@ -637,7 +639,7 @@ class _AngularFriction:
         self.cancelled = wp.zeros(1, dtype=int, device=device)
         self._terms = wp.zeros((4, len(keys)), dtype=dtype, device=device)
         self._sums = SegmentedReduction(len(keys), groups, 4, dtype=dtype, device=device)
-        self._alignment = {"guard": 0, "mask": 1, "frozen": 2}[contact._alignment_policy]
+        self._alignment = ALIGNMENT_POLICIES.index(contact._alignment_policy)
         self.velocity_scale = angular_velocity_scale(velocity_scale, self.numpy_dtype)
         # Law inputs and outputs: magnitudes and lift of the kinematics, the iterate history of the tangent rule
         # (the current and the previous Newton iterate's phi) and the falloff angle.

@@ -7,6 +7,22 @@ from typing import Any
 
 import warp as wp
 
+#: The ``alignment_policy`` names; a policy's position is its code in the contact kernels.
+ALIGNMENT_POLICIES = ("guard", "mask", "frozen", "projected")
+#: The policies that multiply a sample by a weight fixed at the step start.
+WEIGHTED_POLICIES = ("frozen", "projected")
+
+
+def material_alignment(policy):
+    """The kernel code of ``policy`` for cloth and cable samples, whose surfaces are open.
+
+    Cloth is sampled from both sides, so a penetrating sample that faces the target's way is its other side and not
+    a crossing. ``"guard"`` masks such a sample; ``"projected"`` (a code past the named ones) keeps its weight, zero
+    there, without the check."""
+    if policy == "projected":
+        return len(ALIGNMENT_POLICIES)
+    return ALIGNMENT_POLICIES.index("mask" if policy == "guard" else policy)
+
 
 @wp.func
 def box_field(scale: Any, point: Any, width: Any):
@@ -57,6 +73,12 @@ def orientation_weight(alignment: Any, width: Any):
         w = z * z * z * polynomial
         dw = -type(width)(30.0) * t * t * z * z / width
     return w, dw
+
+
+@wp.func
+def projected_weight(alignment: Any):
+    """Share of a sample's area that faces the target, ``max(0, -a)``; rounding of ``a`` cannot take it past one."""
+    return wp.clamp(-alignment, type(alignment)(0.0), type(alignment)(1.0))
 
 
 @wp.func

@@ -1,0 +1,1 @@
+Add `alignment_policy="projected"` to the experimental `SolverMonolithic`: each contact sample counts only the part of its area that faces the target, so the walls of a punch pressed into a flat target carry no normal force.

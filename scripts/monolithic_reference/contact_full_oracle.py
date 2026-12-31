@@ -178,7 +178,7 @@ def iter_full(
     """
     require_single_tet(actors, "The full contact oracle")
     _check_native(state, start)
-    if alignment_policy not in (None, "guard", "mask", "frozen"):
+    if alignment_policy not in (None, "guard", "mask", "frozen", "projected"):
         raise ValueError("Unsupported full-oracle alignment policy")
     if alignment_smoothing > 0 and alignment_policy != "frozen":
         raise ValueError("Alignment smoothing requires the frozen policy")
@@ -227,7 +227,14 @@ def iter_full(
         if any(not np.isfinite(value).all() for value in (e, r, b)):
             raise ValueError("Nonfinite full-oracle local contribution")
         masked, orientation_weight = False, 1.0
-        if alignment_policy == "frozen":
+        if alignment_policy in ("guard", "projected"):
+            # The solver's crossing test at the step start and at the iterate: unit dot product above GUARD_ALIGNMENT.
+            for frame, at, face in ((initial, yn, old_normal), (current, y, normal)):
+                phi, gradient = geometry(at, kind, scales[target], box_smoothing=box_smoothing)[:2]
+                facing = np.dot(frame[target][:3, :3].T @ face, gradient)
+                if phi - offset < 0 and facing > GUARD_ALIGNMENT * np.linalg.norm(gradient):
+                    raise ValueError("Invalid full-oracle contact alignment")
+        if alignment_policy in ("frozen", "projected"):
             e, r, b, orientation_weight = frozen_local(
                 y,
                 yn,
@@ -241,9 +248,10 @@ def iter_full(
                 a=falloff,
                 box_smoothing=box_smoothing,
                 alignment_smoothing=alignment_smoothing,
+                projected=alignment_policy == "projected",
             )
             masked = orientation_weight == 0
-        elif alignment_policy is not None:
+        elif alignment_policy == "mask":
             old_rt = initial[target][:3, :3]
             old_geometry = geometry(yn, kind, scales[target], box_smoothing=box_smoothing)
             gradient = geometry(y, kind, scales[target], box_smoothing=box_smoothing)[1]
@@ -258,15 +266,6 @@ def iter_full(
             masked = np.dot(old_rt.T @ old_normal, old_geometry[1]) > 0
             if uncertified or np.linalg.norm(old_geometry[1]) == 0:
                 masked = np.dot(rt.T @ normal, gradient) > 0
-            if alignment_policy == "guard":
-                # The solver's crossing test: unit dot product above GUARD_ALIGNMENT.
-                old_gradient = old_geometry[1]
-                if (
-                    old_geometry[0] - offset < 0
-                    and np.dot(old_rt.T @ old_normal, old_gradient) > GUARD_ALIGNMENT * np.linalg.norm(old_gradient)
-                ) or (gap < 0 and np.dot(rt.T @ normal, gradient) > GUARD_ALIGNMENT * np.linalg.norm(gradient)):
-                    raise ValueError("Invalid full-oracle contact alignment")
-                masked = False
             if masked:
                 e, r, b = np.zeros(2), np.zeros(3), np.zeros((3, 3))
                 orientation_weight = 0.0

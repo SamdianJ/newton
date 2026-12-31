@@ -5581,6 +5581,122 @@
     "assets": [],
     "expected_s": null
    }
+  },
+  {
+   "id": "contact-projected-area",
+   "stage": "P14",
+   "unit": {
+    "cpu": [
+     "TestContactProjected.test_crossings_are_rejected_cpu",
+     "TestContactProjected.test_force_is_the_overlap_volume_cpu",
+     "TestContactProjected.test_options",
+     "TestContactProjected.test_rounding_covers_the_weight_cpu",
+     "TestContactProjected.test_tet_walls_carry_nothing_cpu",
+     "TestContactProjected.test_the_step_start_must_have_a_field_cpu",
+     "TestContactProjected.test_the_step_start_records_the_rounding_cpu",
+     "TestContactProjected.test_virtual_work_cpu",
+     "TestContactProjected.test_weight_belongs_to_the_step_start_cpu",
+     "TestContactProjected.test_weight_scales_the_whole_term_cpu",
+     "TestFeatureSwitches.test_tactile_punch_control_loads_the_wall"
+    ],
+    "cuda": [
+     "TestContactProjected.test_crossings_are_rejected_cuda_0",
+     "TestContactProjected.test_force_is_the_overlap_volume_cuda_0",
+     "TestContactProjected.test_graph_matches_eager_cuda_0",
+     "TestContactProjected.test_mesh_target_cuda_0",
+     "TestContactProjected.test_rounding_covers_the_weight_cuda_0",
+     "TestContactProjected.test_tet_walls_carry_nothing_cuda_0",
+     "TestContactProjected.test_the_step_start_must_have_a_field_cuda_0",
+     "TestContactProjected.test_the_step_start_records_the_rounding_cuda_0",
+     "TestContactProjected.test_virtual_work_cuda_0",
+     "TestContactProjected.test_weight_belongs_to_the_step_start_cuda_0",
+     "TestContactProjected.test_weight_scales_the_whole_term_cuda_0"
+    ]
+   },
+   "pr": [
+    "tactile-punch-short/fp32"
+   ],
+   "daily": {
+    "job": "stage::fp32::feature/contact-projected-area",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/tactile_layer_e1b_frozen_v1.json",
+     "scripts/monolithic_reference/fixtures/tactile_layer_gates_frozen_v1.json",
+     "scripts/monolithic_reference/fixtures/tactile_layer_reference_frozen_v1.json"
+    ],
+    "command": [
+     [
+      "run_tactile_layer",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/tactile_layer_e1b_frozen_v1.json",
+      "--variant",
+      "plane",
+      "--precision",
+      "fp32",
+      "--device",
+      "cuda:0",
+      "--graph",
+      "--output",
+      "{output}/plane"
+     ],
+     [
+      "run_tactile_layer",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/tactile_layer_e1b_frozen_v1.json",
+      "--variant",
+      "gel",
+      "--precision",
+      "fp32",
+      "--device",
+      "cuda:0",
+      "--graph",
+      "--output",
+      "{output}/gel"
+     ],
+     [
+      "run_tactile_layer",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/tactile_layer_e1b_frozen_v1.json",
+      "--variant",
+      "plane",
+      "--precision",
+      "fp32",
+      "--device",
+      "cuda:0",
+      "--graph",
+      "--output",
+      "{output}/plane-control",
+      "--without",
+      "projected_area"
+     ],
+     [
+      "tactile_layer_criteria",
+      "E1b",
+      "{output}/plane",
+      "{output}/gel",
+      "--gates",
+      "scripts/monolithic_reference/fixtures/tactile_layer_gates_frozen_v1.json",
+      "--reference",
+      "scripts/monolithic_reference/fixtures/tactile_layer_reference_frozen_v1.json",
+      "--control",
+      "{output}/plane-control",
+      "--output",
+      "{output}/criteria-E1b.json"
+     ],
+     [
+      "feature_verdict",
+      "tactile-layer",
+      "{output}/criteria-E1b.json",
+      "--expect-precision",
+      "fp32",
+      "--expect-device",
+      "cuda:0",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [],
+    "expected_s": null
+   }
   }
  ]
 }

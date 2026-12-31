@@ -321,6 +321,17 @@ class SolverMonolithic(SolverBase):
     checkpoint identity; geometry bias and step-lag error need separate task
     qualification and are not solver convergence allowances.
 
+    ``alignment_policy="projected"`` counts of each sample only the area that
+    faces the target: its force and energy carry the weight ``max(0, -a)``, with
+    ``a`` the unit dot product of the sample's surface normal and the target's
+    distance gradient at the physical step start. The wall of a punch pressed
+    into a flat target then carries nothing, and the normal force of a closed
+    surface of one stiffness is that stiffness times the overlap volume, where
+    ``normal_smoothing`` is small against the depth. Rigid, link and tet surfaces
+    reject crossings as under ``"guard"``; cloth and cables, whose far side
+    belongs there, do not. Mesh targets need ``smooth_sdf``; ``box_smoothing``
+    and ``alignment_smoothing`` are refused.
+
     A step converges when every residual row satisfies its own physical
     tolerance [N or N m]: the largest of an absolute target, a relative
     tolerance on its block's residual at the step's first iterate (the

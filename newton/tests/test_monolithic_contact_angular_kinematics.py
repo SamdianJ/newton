@@ -736,7 +736,7 @@ def _reference_samples(run, angular):
         weight = 1.0
         if policy == "mask" and soft_normal[key] @ g > 0:
             weight = 0.0
-        elif policy == "frozen":
+        elif policy in ("frozen", "projected"):
             weight = max(float(orientation[key]), 0.0) * length
         value = weight * stiffness * float(area[key]) * penalty * slope
         if value > 0:
@@ -808,7 +808,7 @@ class TestAngularPairLoad(unittest.TestCase):
         return run, angular, shapes
 
     def test_resting_pairs_by_policy(self):
-        for policy in ("guard", "mask", "frozen"):
+        for policy in ("guard", "mask", "frozen", "projected"):
             for stack in (False, True):
                 for precision in (SolverMonolithic.Precision.FP64, SolverMonolithic.Precision.FP32):
                     with self.subTest(policy=policy, stack=stack, precision=precision.value):
@@ -919,7 +919,7 @@ class TestAngularPairLoad(unittest.TestCase):
     def test_sample_weights_and_cancelling_normals(self):
         """Masked, uncertified and frozen-sentinel samples carry no load; frozen weights scale it by w |g|;
         loads of opposite normals cancel to a zero normal with the load kept."""
-        for policy in ("guard", "mask", "frozen"):
+        for policy in ("guard", "mask", "frozen", "projected"):
             with self.subTest(policy=policy):
                 model, _ = resting_scene(stack=False)
                 run = solver_for(model, alignment_policy=policy)
@@ -940,7 +940,7 @@ class TestAngularPairLoad(unittest.TestCase):
                 uncertified = start.uncertified.numpy().copy()
                 uncertified[loaded[0]] = 1
                 soft_normal[loaded[1]] = gradient[loaded[1]]  # masked under "mask"
-                orientation[loaded[2]] = -1.0  # the undefined-normal sentinel under "frozen"
+                orientation[loaded[2]] = -1.0  # the undefined-normal sentinel of the weighted policies
                 orientation[loaded[3]] = 0.25
                 gradient[loaded[4]] *= 2.0  # |g| enters the frozen weight
                 for array, values in (
@@ -955,7 +955,7 @@ class TestAngularPairLoad(unittest.TestCase):
                 np.testing.assert_allclose(angular.load.numpy(), loads, rtol=1e-12)
                 np.testing.assert_allclose(angular.normal.numpy(), normals, atol=1e-12)
                 # Each alteration's effect under this policy, from the unaltered per-sample loads.
-                frozen, masked = policy == "frozen", policy == "mask"
+                frozen, masked = policy in ("frozen", "projected"), policy == "mask"
                 factors = [0.0, 0.0 if masked else 1.0, 0.0 if frozen else 1.0, 0.25 if frozen else 1.0]
                 factors.append(2.0 if frozen else 1.0)
                 expected = base.copy()

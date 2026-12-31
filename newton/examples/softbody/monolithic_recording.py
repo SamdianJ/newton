@@ -117,7 +117,7 @@ def measure(run, state):
     # Leaves the solver kinematics at the accepted state, as before measurement.
     args = batch._state(*_native_inputs(run, state))
     gaps, slips, load, work = [], [], 0.0, 0.0
-    # Contacts the alignment mask omits still report their loads and penetration.
+    # Contacts the alignment policy omits (weight zero) still report their loads and penetration.
     masked_keys, masked_gaps, omitted_sum = [], [], np.zeros(4)
     for mode in batch._chunks():
         batch._stage(args, mode, run._dt, begin=False)
@@ -137,7 +137,7 @@ def measure(run, state):
         work += float(np.sum(friction * slide))
         slips.append(np.linalg.norm(slip, axis=1))
         omitted = batch.omitted.numpy()[:n]
-        active = np.any(omitted[:, 2:] > 0, axis=1)
+        active = np.any(omitted[:, 2:] > 0, axis=1) & (batch.response.orientation.numpy()[:n] == 0)
         masked_keys.extend(batch.pool.candidates.identities.numpy()[:n][active].tolist())
         masked_gaps.append(gaps[-1][active])
         omitted_sum += omitted.sum(axis=0)

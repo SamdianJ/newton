@@ -25,7 +25,7 @@ def native_terms(source):
     return batch.pool.energy.result.numpy()[:2].copy(), batch.pool.residual.result.numpy().copy(), batch_matrix(batch)
 
 
-def compare(test, run, terms, state, start, *, mesh_fields=None):
+def compare(test, run, terms, state, start, *, mesh_fields=None, **policy):
     c = run._contact
     energy, residual, matrix = terms
     stiffness, mu, velocity, width, radius = c.parameters
@@ -40,6 +40,7 @@ def compare(test, run, terms, state, start, *, mesh_fields=None):
         width=width,
         falloff=velocity * 0.001,
         mesh_fields=mesh_fields,
+        **policy,
     )
     test.assertEqual(len(full["records"]), c.count)
     np.testing.assert_allclose(energy, full["energy"], rtol=1e-8, atol=1e-12)
@@ -63,6 +64,7 @@ def compare(test, run, terms, state, start, *, mesh_fields=None):
             width=width,
             falloff=velocity * 0.001,
             mesh_fields=mesh_fields,
+            **policy,
         )
     np.testing.assert_array_equal(again["residual"], full["residual"])
     test.assertEqual(again["records"].keys(), full["records"].keys())
@@ -165,7 +167,7 @@ def test_mesh_input(test, device):
 
 
 def test_curved_target(test, device):
-    """Compare sphere target curvature and local transforms."""
+    """Compare sphere target curvature and local transforms, also under partial weights."""
     model = contact_scene(device, "R-T")
     kinds = model.shape_type.numpy()
     scales = model.shape_scale.numpy()
@@ -177,31 +179,35 @@ def test_curved_target(test, device):
     transforms = model.shape_transform.numpy()
     transforms[shape] = np.asarray(wp.transform((0, 0.001, 0.002), wp.quat_identity()))
     model.shape_transform.assign(transforms)
-    run = contact_solver(model)
-    batch = native_batch(run)
-    state = contact_state(run, "R-T")
-    start = physical(state)
-    query(batch, run, state, start=True)
-    perturb(run, state, start, np.linspace(-0.2, 0.3, run._layout.scalar_dof_count), 1e-6)
-    query(batch, run, state)
-    compare(test, run, native_terms(batch), state, start)
+    for policy in ({}, {"alignment_policy": "projected"}):
+        with test.subTest(**policy):
+            run = contact_solver(model, **policy)
+            batch = native_batch(run)
+            state = contact_state(run, "R-T")
+            start = physical(state)
+            query(batch, run, state, start=True)
+            perturb(run, state, start, np.linspace(-0.2, 0.3, run._layout.scalar_dof_count), 1e-6)
+            query(batch, run, state)
+            compare(test, run, native_terms(batch), state, start, **policy)
+            if policy:
+                count = int(batch.pool.records.count.numpy()[0])
+                loaded = batch.response.orientation.numpy()[batch.pool.records.identities.numpy()[:count]]
+                test.assertTrue(((loaded > 0.01) & (loaded < 0.99)).any())
 
 
 def test_frozen_complete_pairs(test, device):
-    """Match frozen normal selection, in-step work and PSD factors under endpoint motion."""
-    for kind, mu in itertools.product(("A-R", "R-R", "R-T", "R-static"), (0.0, 0.5)):
-        with test.subTest(kind=kind, mu=mu):
-            run = contact_solver(
-                contact_scene(device, kind),
-                friction_coefficient=mu,
-                alignment_policy="frozen",
-                box_smoothing=25e-6,
-                alignment_smoothing=0.1,
-            )
+    """Match step-start weights, in-step work and PSD factors under endpoint motion."""
+    policies = (
+        {"alignment_policy": "frozen", "box_smoothing": 25e-6, "alignment_smoothing": 0.1},
+        {"alignment_policy": "projected"},
+    )
+    for kind, mu, policy in itertools.product(("A-R", "R-R", "R-T", "R-static"), (0.0, 0.5), policies):
+        with test.subTest(kind=kind, mu=mu, policy=policy["alignment_policy"]):
+            run = contact_solver(contact_scene(device, kind), friction_coefficient=mu, **policy)
             state, batch = contact_state(run, kind), native_batch(run)
             values = physical(state)
             turn = np.zeros(run._layout.scalar_dof_count)
-            turn[run._rigid.actors[0].dof_start + 5] = 1
+            turn[run._rigid.actors[0].dof_start + 3 :][:3] = (0, 0, 1) if "box_smoothing" in policy else (1, 0.7, 1)
             perturb(run, state, values, turn, 0.05)
             start = physical(state)
             query(batch, run, state, start=True)
@@ -220,9 +226,7 @@ def test_frozen_complete_pairs(test, device):
                 width=width,
                 mu=mu,
                 falloff=velocity * 0.001,
-                alignment_policy="frozen",
-                box_smoothing=25e-6,
-                alignment_smoothing=0.1,
+                **policy,
             )
             energy, residual, matrix = native_terms(batch)
             np.testing.assert_allclose(energy, full["energy"], rtol=2e-8, atol=1e-11)

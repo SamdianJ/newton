@@ -53,7 +53,7 @@ def local_law(device, alignment, current_alignment=None):
     wp.launch(
         _freeze_orientation,
         1,
-        [geometry, wp.float64(0.1), wp.float64(np.finfo(float).eps), wp.array([1], dtype=int, device=device)],
+        [geometry, wp.float64(0.1), wp.float64(np.finfo(float).eps), wp.array([1], dtype=int, device=device), 2],
         device=device,
     )
     if current_alignment is not None:
@@ -320,13 +320,14 @@ def test_translated_torque_magnitude(test, device):
 
 def test_frozen_candidate_refresh(test, device):
     """New spatial candidates retain their original step coefficient, including after restart."""
-    run = contact_solver(
-        contact_scene(device, "A-R"),
-        alignment_policy="frozen",
-        box_smoothing=25e-6,
-        alignment_smoothing=0.1,
-        friction_coefficient=0.0,
-    )
+    for options in ({"alignment_policy": "frozen", "box_smoothing": 25e-6, "alignment_smoothing": 0.1},
+                    {"alignment_policy": "projected"}):  # fmt: skip
+        with test.subTest(policy=options["alignment_policy"]):
+            _check_candidate_refresh(test, device, options)
+
+
+def _check_candidate_refresh(test, device, options):
+    run = contact_solver(contact_scene(device, "A-R"), friction_coefficient=0.0, **options)
     state = contact_state(run, "A-R")
     com = state._monolithic_coupled.rigid_com
     original = com.numpy().copy()
@@ -444,7 +445,7 @@ def test_recorded_gap_and_normal_force(test, device):
                 setattr(geometry, name, wp.zeros(1, dtype=vector, device=device))
             eps = dtype(np.finfo(scalar).eps)
             count = wp.array([1], dtype=int, device=device)
-            wp.launch(_freeze_orientation, 1, [geometry, dtype(0.1), eps, count], device=device)
+            wp.launch(_freeze_orientation, 1, [geometry, dtype(0.1), eps, count, 2], device=device)
             ints = wp.zeros(1, dtype=int, device=device)
             flags = wp.zeros(3, dtype=int, device=device)
             residual = wp.zeros(1, dtype=vector, device=device)

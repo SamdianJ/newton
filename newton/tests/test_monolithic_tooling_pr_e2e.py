@@ -55,7 +55,7 @@ class TestManifest(unittest.TestCase):
 
     def test_frozen_manifest_loads_and_pins_its_inputs(self):
         manifest = run_pr_e2e.load_manifest(run_pr_e2e.MANIFEST)
-        self.assertEqual(len(manifest["cases"]), 14)
+        self.assertEqual(len(manifest["cases"]), 15)
         for case in manifest["cases"]:
             for path, digest in case["inputs"].items():
                 self.assertEqual(run_pr_e2e.sha256(run_pr_e2e.ROOT / path), digest, f"{case['id']}: {path}")
@@ -582,6 +582,30 @@ class TestFeatureSwitches(unittest.TestCase):
         self.assertEqual(options["on"]["contact_stiffness"], {"default": 1e8, "sides": {"('tet', 0)": 1e10}})
         self.assertEqual(options["off"]["contact_stiffness"], 1e8)
         self.assertGreater(travels["off"], 1.5 * travels["on"])
+
+    def test_tactile_punch_control_loads_the_wall(self):
+        """The E1b case on the rigid plane counts the facing area; its control lets the punch wall carry load."""
+        fixtures = run_pr_e2e.FIXTURES
+        recipe = json.loads((fixtures / "tactile_layer_e1b_frozen_v1.json").read_text())
+        recipe.update(ramp_steps=4, hold_steps=8, frame_stride=4)
+        recipe["solver"]["linear_max_iterations"] = 20  # one degree of freedom
+        recipe["variants"]["plane"]["loads_n"] = [19.5]
+        values = {}
+        with tempfile.TemporaryDirectory() as folder, mock.patch("builtins.print"):
+            tmp = Path(folder)
+            (tmp / "recipe.json").write_text(json.dumps(recipe))
+            case = {"id": "punch", "precision": "fp64", "steps": 12, "scene": "E1b", "variant": "plane"}
+            case.update(
+                recipe=str(tmp / "recipe.json"), gates_file=str(fixtures / "tactile_layer_gates_frozen_v1.json")
+            )
+            case["reference"] = str(fixtures / "tactile_layer_reference_frozen_v1.json")
+            for name, off in (("on", {}), ("off", {"without": ["projected_area"]})):
+                published, values[name], details = run_pr_e2e._tactile_layer(case, tmp / name, "cpu", off)
+                self.assertEqual((published, details["missing"]), (12, {}), details)
+                options = json.loads((tmp / name / "manifest.json").read_text())["solver_options"]
+                self.assertEqual(options["alignment_policy"], "projected" if name == "on" else "guard")
+        self.assertEqual(values["on"]["side_share"], 0.0)
+        self.assertGreater(values["off"]["side_share"], 0.02)
 
     def test_hand_root_drive_and_object_collision_switches(self):
         from newton import ShapeFlags  # noqa: PLC0415
