@@ -953,8 +953,9 @@ def test_with_cloth_and_cable_contact(test, device):
 
 def test_averaged_exact_tets_beside_contact_and_cloth(test, device):
     """FP64: tet contact adds the same energy, residual and tangent to volume-averaged tets with the exact tangent as
-    to plain ones, beside a cloth with its own exact tangent; without the contact, whose tangent is Gauss-Newton, the
-    whole tangent is the derivative of the residual. Steps with all of them converge in both precisions."""
+    to plain ones, beside a compressed cloth with its own exact tangent; without the contact, whose tangent is
+    Gauss-Newton, the whole tangent is the derivative of the residual, the cloth's rows included. Steps with all of
+    them converge in both precisions."""
     config = {**TILTED, "candidate_capacity": 1024}
     exact = {"tet_search_tangent": "exact", "cloth_search_tangent": "exact"}
     model, ranges, _, cloths = tet_model(device, tilted_pair(), cloth=True)
@@ -962,11 +963,13 @@ def test_averaged_exact_tets_beside_contact_and_cloth(test, device):
     source = model.state()
     positions, tets = source.particle_q.numpy(), slice(ranges[0][0], ranges[-1][1])
     positions[tets] += rng.uniform(-1.0e-4, 1.0e-4, positions[tets].shape).astype(np.float32)
+    sheets = positions[tets.stop :].reshape(-1, 3, 3)
+    sheets += 0.05 * (sheets.mean(axis=1, keepdims=True) - sheets)  # 5 % shorter: the membrane pushes
     source.particle_q.assign(positions)
 
-    def assembled(average, contact):
+    def assembled(average, contact, **forms):
         solver = make_solver(
-            model, tet_contact=config if contact else None, cloths=cloths, tet_volume_average=average, **exact
+            model, tet_contact=config if contact else None, cloths=cloths, tet_volume_average=average, **exact | forms
         )
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)  # pre-compressed samples
@@ -978,7 +981,7 @@ def test_averaged_exact_tets_beside_contact_and_cloth(test, device):
         operator = solver._linear._material_operator
         test.assertEqual(operator is not None, average)
         tangent = dense_tangent(solver) + (operator.dense() if average else 0.0)
-        if not contact:
+        if not contact and not forms:
             step, direction = 1.0e-8, np.random.default_rng(2).uniform(-1, 1, count)
             values = []
             for sign in (1.0, -1.0):
@@ -992,6 +995,11 @@ def test_averaged_exact_tets_beside_contact_and_cloth(test, device):
     both, averaged, touching, plain = (
         assembled(average, contact) for average, contact in ((True, True), (True, False), (False, True), (False, False))
     )
+    projected = assembled(False, False, cloth_search_tangent="projected")[2]
+    changed = np.abs(projected - plain[2])
+    rows = slice(3 * tets.stop, None)
+    test.assertGreater(changed[rows, rows].max(), 1e-3 * np.abs(plain[2][rows, rows]).max())
+    test.assertEqual(changed[: rows.start].max(), 0.0)
     for name, *parts in zip(("energy", "residual", "tangent"), both, averaged, touching, plain, strict=True):
         with_both, with_average, with_contact, without = (np.asarray(part) for part in parts)
         added = with_contact - without

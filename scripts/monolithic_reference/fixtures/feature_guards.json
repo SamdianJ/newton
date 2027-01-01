@@ -6310,6 +6310,7 @@
      "TestMonolithicTactileFinger.test_only_a_press_has_a_reference",
      "TestMonolithicTactileFinger.test_record_problems_are_named",
      "TestMonolithicTactileFinger.test_a_phase_without_contact_fails",
+     "TestMonolithicTactileFinger.test_refuses_a_pad_from_another_mesh",
      "TestMonolithicTactileFinger.test_rim_of_the_pad_is_told_apart",
      "TestMonolithicTactileFinger.test_samples_lie_on_the_pressed_face",
      "TestMonolithicTactileFinger.test_scene_and_options_are_those_of_the_recipe",

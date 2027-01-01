@@ -134,7 +134,7 @@ def test_wrench_carries_the_contact_force(test, device):
     """Contact force, weight and rate of momentum of a pressed gel add up to its wrench on the link, and that wrench
     drives the joint. On the free box the contact force is taken from the box's own motion. In FP32 the balances hold to
     its rounding; the driven finger of the tactile scenes (E2) loads no face with bonded vertices, so this is their
-    FP32 check."""
+    FP32 check. The published joint force holds the contact on the bonded vertices, the link's body wrench does not."""
     gravity = np.array([1.0, 2.0, -9.81], dtype=np.float32).astype(np.float64)
     options = {"friction_coefficient": 0.5, "friction_velocity_scale": 1e-3, "linear_max_iterations": 80}
     graphs = wp.get_device(device).is_cuda
@@ -180,6 +180,19 @@ def test_wrench_carries_the_contact_force(test, device):
                     push = (state.body_qd.numpy()[box, :3] - box_before[box, :3]) / DT - gravity
                     push *= model.body_mass.numpy()[box]
                     np.testing.assert_allclose(contact.sum(axis=0), -push, rtol=0, atol=push_error * size)
+                published = solver.get_contact_forces(state)
+                if kind == "hinge":
+                    share_error = 1e-9 if exact else 1e-4  # measured in FP32 on the CPU: at most 6.4e-7
+                    pivot = model.joint_X_p.numpy()[0].astype(np.float64)
+                    axis = quat_matrix(pivot[3:])[:, 1]
+                    arms = state.particle_q.numpy()[bonded].astype(np.float64) - pivot[:3]
+                    torque = np.cross(arms, contact[bonded]).sum(axis=0) @ axis
+                    test.assertGreater(abs(torque), 1e-3 * size)
+                    np.testing.assert_allclose(published.joint_force[0], torque, rtol=share_error)
+                    np.testing.assert_array_equal(published.body_wrench[attachments[0]["body"]], 0.0)
+                    if target == "body":
+                        pushed = published.body_wrench[model.body_count - 1, :3]
+                        np.testing.assert_allclose(pushed, -contact.sum(axis=0), rtol=0, atol=share_error * size)
                 poses, _ = link_poses(solver, state)
                 link = solver._attachment.packed_bodies[0]
                 force = weight + contact
