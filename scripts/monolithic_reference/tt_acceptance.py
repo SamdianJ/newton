@@ -1087,8 +1087,10 @@ def judge_e4(
     for item in suite.get("items", []):
         job, _, rest = item.get("id", "").partition("::")
         parts = rest.split(".")
-        if job in ("cpu", "cuda") and len(parts) >= 2:
-            suite_items.setdefault((job, ".".join(parts[-2:])), []).append(item.get("classification"))
+        if job in ("cpu", "cuda"):
+            # ``module.Class.method``; the method of an example test has a dot itself (``test_softbody.example_...``).
+            for start in range(len(parts) - 1):
+                suite_items.setdefault((job, ".".join(parts[start:])), []).append(item.get("classification"))
     for feature in (registry or {}).get("features", []):
         unit = feature.get("unit") if isinstance(feature.get("unit"), dict) else {}
         for device in ("cpu", "cuda"):
