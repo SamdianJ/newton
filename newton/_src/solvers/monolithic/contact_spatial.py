@@ -363,6 +363,12 @@ class _ContactSpatial:
                 (faces >= c.actor_samples.self_face_offset) & np.isin(sources, list(grid)), sources + virtual, sources
             )
             fields[0] = sources
+        if c.bonded_faces is not None:
+            # A bonded tet has a source of its own: it does not meet the shapes of its link.
+            tet_faces = sources == -1
+            groups = c.bonded_faces.groups[np.where(tet_faces, faces, 0)]
+            sources = np.where(tet_faces & (groups >= 0), 2 * virtual + groups, sources)
+            fields[0] = sources
         material = c._materials is not None
         slots_per_patch = 1 if material else 3
         sample_stride = int(max(_slots, default=0)) + 1
@@ -403,7 +409,7 @@ class _ContactSpatial:
         bound_triangles = c.triangles.numpy().tolist()
         face_reach, face_material = [], []
         for key, ordinal in unique_faces:
-            source = key - virtual if key >= virtual else key
+            source = -1 if key >= 2 * virtual else key - virtual if key >= virtual else key
             face = ordinal // sample_stride if material else ordinal
             source_shapes.append(max(-1, source))
             face_material.append(face if source == -3 else -1)

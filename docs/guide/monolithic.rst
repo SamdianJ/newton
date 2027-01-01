@@ -276,6 +276,12 @@ force sets in at that distance before contact, 0.1 mm by default. Raising the
 stiffness of the pad alone leaves the conditioning of the other contacts as it
 was.
 
+Judge by the peak pressure, not the mean: a pad 8 mm long and 4.6 mm thick on
+average, of Young's modulus 0.5 MPa, that presses a bar of 4 mm diameter with 3 N
+reaches 0.33 MPa and sinks 0.04 mm at 1e10 Pa/m, and 0.43 MPa and 0.025 mm at
+2e10 Pa/m. The depth exceeds pressure over stiffness because the force counts the
+rest area of a face that has stretched.
+
 Torsional and rolling friction
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -787,8 +793,9 @@ bodies nor two materials of one body. The mean does not remove the error of a
 coarse mesh: use at least four elements through a layer that is pressed. A
 vertex now couples to the vertices two elements away. This part of the tangent
 is not assembled; PCG applies it directly and the preconditioners see only its
-3x3 diagonal blocks. A checkpoint resumes only with the option it was written
-with.
+3x3 diagonal blocks. Keep ``block_jacobi`` with this option: ``sgs`` and
+``chebyshev`` no longer save iterations, and each of theirs costs more. A
+checkpoint resumes only with the option it was written with.
 
 PCG preconditioner
 ~~~~~~~~~~~~~~~~~~
@@ -888,8 +895,8 @@ vertices:
 
 A bonded vertex has no unknowns of its own. Its position follows from the joint
 coordinates in every trial, so the bond is exact and has no stiffness to choose.
-The elastic, inertial, gravity and applied forces on the bonded vertices act on
-the joints; the reaction moves the finger. Build the bonded vertices as ordinary
+The elastic, inertial, gravity, contact and applied forces on the bonded vertices
+act on the joints; the reaction moves the finger. Build the bonded vertices as ordinary
 vertices with mass, and leave the mass and inertia of the link in the Model
 without the pad, or the pad counts twice.
 
@@ -901,15 +908,28 @@ is farthest off. Pass it the ``dt`` of the following steps.
 
 ``solver.get_attachment_wrenches(state)`` returns the force [N] and moment [N m]
 of each bonded body on its link in the world frame, about the link's center of
-mass. At rest it is the weight of the body plus the loads on it.
+mass. At rest it is the weight of the body plus the loads on it, contact
+included.
+
+Shapes touch the surface of a bonded body as they touch any tet body, with the
+same stiffness and friction options and the key ``("tet", k)``. Two kinds of
+contact samples do not exist:
+
+- samples against the shapes of the body's own link and of links welded to it (by
+  joints without motion). The pad may overlap the finger it sits on. Shapes on the
+  world and on other links keep their contact, also when none of them can move;
+- samples on surface faces whose three vertices are all bonded. Such a face moves
+  with the link, so the link's own shapes should stop objects there. Construction
+  warns (``RuntimeWarning``) when no shape of the link lies behind a face like
+  this, because objects then pass through it. The check looks at the collision
+  flags of those shapes, not at their collision filters: a shape that is filtered
+  against an object does not stop it.
 
 Limits: one tet body can be bonded to one link (a link can carry several bodies);
 the link must belong to an articulation, fixed or floating; the body needs free
 vertices; ``tet_contact``, ``cloth_inputs``, ``cable_inputs`` and the Kim material
-are refused. Bonded bodies cannot touch anything yet: construction raises
-``ValueError`` while a shape has ``ShapeFlags.COLLIDE_PARTICLES``. As with rigid
-bodies, implicit Euler conserves linear momentum but damps rotation with an error
-proportional to the time step.
+are refused. As with rigid bodies, implicit Euler conserves linear momentum but
+damps rotation with an error proportional to the time step.
 
 Contact between tet bodies
 ~~~~~~~~~~~~~~~~~~~~~~~~~~

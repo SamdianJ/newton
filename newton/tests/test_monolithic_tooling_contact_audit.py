@@ -249,8 +249,10 @@ def test_guard_oracle_accepts_lateral_samples(test, device):
 
 class TestAuditRefusesPerPairFriction(unittest.TestCase):
     def test_audits_refuse_a_friction_table(self):
-        """The full oracle evaluates one friction coefficient and one stiffness, so tables are refused (P9f PR2)."""
+        """The full oracle evaluates one friction coefficient and one stiffness and knows no bonded vertices, so
+        these options are refused (P9f PR2)."""
         from newton.tests.test_monolithic_contact_material_mu import rigid_scene, solver_for  # noqa: PLC0415
+        from newton.tests.test_monolithic_tet_attachment import bonded_scene, make_solver  # noqa: PLC0415
 
         model, _shapes = rigid_scene()
         for option, value in (
@@ -261,6 +263,11 @@ class TestAuditRefusesPerPairFriction(unittest.TestCase):
             for audit in (comparison.audit_contact_state, comparison.audit_spatial_contact_state):
                 with self.subTest(audit=audit.__name__), self.assertRaisesRegex(ValueError, option):
                     audit(run, None, None, 0.001)
+        model, attachments, density = bonded_scene("cpu", "hinge", cells=(1, 1, 1))
+        run = make_solver(model, attachments, density)
+        for audit in (comparison.audit_contact_state, comparison.audit_spatial_contact_state):
+            with self.subTest(audit=audit.__name__), self.assertRaisesRegex(ValueError, "tet_attachment"):
+                audit(run, None, None, 0.001)
 
 
 class TestNativeContactAudit(unittest.TestCase):

@@ -1,0 +1,30 @@
+{
+  "schema": "tactile-finger-gates/1",
+  "status": "frozen",
+  "description": "P14 E2.",
+  "max_stopped_steps": 0,
+  "min_det_f": 0.2,
+  "bond": 1.0,
+  "reaction": 0.001,
+  "elastic": 0.001,
+  "drive": 0.001,
+  "slip": 0.01,
+  "stick": 0.5,
+  "penetration": 0.01,
+  "midplane": 1.0,
+  "controls": {
+    "E2": [
+      {
+        "variant": "finger-block",
+        "without": "attachment",
+        "gate": "bond",
+        "also": [
+          "reaction",
+          "drive",
+          "slip",
+          "stick"
+        ]
+      }
+    ]
+  }
+}

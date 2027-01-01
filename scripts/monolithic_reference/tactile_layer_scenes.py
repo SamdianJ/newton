@@ -14,13 +14,13 @@ from types import SimpleNamespace
 
 import numpy as np
 import warp as wp
-from newton.solvers.experimental.monolithic import SolverMonolithic, build_smooth_sdf
+from newton.solvers.experimental.monolithic import SolverMonolithic, build_smooth_sdf, inspection
 
 import newton
 
 from .tet_stress_scenes import lame, tet_volumes
 
-FEATURES = ("volume_average", "projected_area", "stiffness_table")
+FEATURES = ("volume_average", "projected_area", "stiffness_table", "attachment")
 
 
 def slab_lines(cell, fine_half_width, growth, half_width):
@@ -37,9 +37,13 @@ def slab_lines(cell, fine_half_width, growth, half_width):
 def gel_slab(gel, layers):
     """Points and tets (six per cell) of the slab; its bonded face is z = -thickness, its free face z = 0."""
     x = slab_lines(gel["cell_m"], gel["fine_half_width_m"], gel["growth"], gel["half_width_m"])
-    z = np.linspace(-gel["thickness_m"], 0, layers + 1)
-    points = np.array(list(itertools.product(x, x, z)))
-    ids = np.arange(len(points)).reshape(len(x), len(x), layers + 1)
+    return lattice(x, x, np.linspace(-gel["thickness_m"], 0, layers + 1))
+
+
+def lattice(x, y, z):
+    """Points (x varies slowest) and tets (six per cell) of a box with the given ascending mesh lines."""
+    points = np.array(list(itertools.product(x, y, z)))
+    ids = np.arange(len(points)).reshape(len(x), len(y), len(z))
     corner = np.stack(np.meshgrid(*(np.arange(n - 1) for n in ids.shape), indexing="ij"), -1).reshape(-1, 3)
     tets = []
     for order in itertools.permutations(range(3)):
@@ -87,7 +91,7 @@ def punch_mesh(radius, fillet, *, height=4e-3, size=2.5e-4, segments=128):
 
 
 def feature_options(features, variant, *, stiffness):
-    """Solver options of the enabled ``features`` of a variant."""
+    """Solver options of the enabled ``features`` of a variant; the scene itself adds those of ``attachment``."""
     unknown = sorted(set(features) - set(FEATURES))
     if unknown:
         raise ValueError(f"Unknown tactile features {unknown}; known: {list(FEATURES)}")
@@ -226,6 +230,56 @@ class PressScene:
         finally:
             self.steps += 1
 
+    def stored_steps(self, stride, requested):
+        return frame_steps(self.ramp, self.hold, len(self.loads), stride, requested)
+
+    def topology(self):
+        """Static arrays the judge recomputes everything from, read back from the Model."""
+        arrays = {"dt": np.asarray([self.dt]), "start_gap": np.asarray([self.gap])}
+        if self.gel is not None:
+            materials, mass = self.model.tet_materials.numpy().astype(float), self.model.particle_mass.numpy()
+            arrays.update(
+                rest_positions=self.model.particle_q.numpy().astype(float),
+                particle_mass=mass.astype(float),
+                tet_indices=self.model.tet_indices.numpy().astype(np.int64),
+                tet_mu=materials[:, 0],
+                tet_lambda=materials[:, 1],
+                fixed=mass == 0,
+            )
+        if self.indenter_points is not None:
+            arrays.update(indenter_points=self.indenter_points, indenter_faces=self.indenter_faces)
+        return arrays
+
+    def frame(self, step):
+        record = {
+            "step": np.int64(step),
+            "joint_q": self.state.joint_q.numpy().astype(float).copy(),
+            "joint_qd": self.state.joint_qd.numpy().astype(float).copy(),
+        }
+        if self.gel is not None:
+            record["x"] = self.state.particle_q.numpy().copy()
+        return record
+
+    def record(self, forces):
+        """Per-step values of the row."""
+        return {"contact_force_n": float(forces.joint_force[0]), "slide_m": float(self.state.joint_q.numpy()[0])}
+
+    def samples(self, step, stored):
+        """At the end of a hold on the plane, the active shape contact samples: normal force [N] and the outward surface
+        normal in the body frame."""
+        if self.target != "plane" or step % (self.ramp + self.hold):
+            return None
+        names = ["contact_identity", "contact_source", "contact_normal_force", "contact_gap"]
+        arrays = inspection.capture(self.solver, self.state, names)["arrays"]
+        identity = arrays["contact_identity"].astype(np.int64)
+        normals = self.solver._contact._batch.all_samples.normals.numpy()[identity]
+        return {
+            "source_body": self.model.shape_body.numpy()[arrays["contact_source"]],
+            "normal_force": arrays["contact_normal_force"].astype(float),
+            "gap": arrays["contact_gap"].astype(float),
+            "normal": normals.astype(float),
+        }
+
 
 def travel(slide, gap):
     """Travel [m] of the indenter past first touch; its lowest point starts ``gap`` above the target at slide 0."""
@@ -237,3 +291,10 @@ def scheduled_load(loads, ramp, hold, step):
     level, inside = divmod(step - 1, ramp + hold)
     before = loads[level - 1] if level else 0.0
     return before + (loads[level] - before) * min((inside + 1) / ramp, 1.0)
+
+
+def frame_steps(ramp, hold, levels, stride, published):
+    """Steps of the stored frames up to ``published``: the stride, every phase end and the last step."""
+    ends = {level * (ramp + hold) + end for level in range(levels) for end in (ramp, ramp + hold)}
+    steps = {0, published} | {s for s in ends if s <= published} | set(range(0, published + 1, stride))
+    return sorted(steps)

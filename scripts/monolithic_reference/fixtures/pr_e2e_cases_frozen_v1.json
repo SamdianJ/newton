@@ -1,7 +1,7 @@
 {
  "version": 1,
  "status": "FROZEN",
- "note": "Stage TT pr tier feature short E2E cases (PRD section 4), approved and frozen by the user on 2026-12-07 (dev/monolithic/TT/TT-3.md). Measured on trunk content at W 22707c19: every case passes and every feature_off control fails at least one gate. Limits are the stage frozen gates where one exists; set at approval: stopped_steps = trunk measured + max(50%, 3); fist-self penetration_self_m 0.004 (trunk 3.16 mm, P9d-SELF-01; the frozen 0.0008 stays the P9d stage gate); cloth-point-cloud layer_separation_m 0.004 (half of trunk 8.2 mm; P9b set no gate); rigid-stack-short 120 steps (its control hard-fails at step 131). Never loosened to obtain PASS; changes need the user's approval. Revised in place by the user's decisions of 2026-12-07 after the TT-3 review, before any accepted record: rigid-stack-short gates the layer loads over its last 10 steps (layer_load_error <= 0.05, the recipe's support_relative) instead of force_balance_relative (identically 0: the solver stores each pair's wrench as f and -f); floating-hold and convex-capsule-drop require grasp_table_pairs >= 1 and fist-self root_rows_contact_force_max_n <= 0 (P9d gate_verdict checks). Extended by P10d PR1 (Claude decision for the new feature tet-moving-boundary, pending user review; P10d PR-01 section 5): tet-twist-short, measured at 3085cfedf: 9 Stopped steps, all in the hold at pi/2 (the FP32 criterion floor P10d-NUM-01; FP64 converges there), so stopped_steps <= 9 + max(50%, 3) = 13; the other limits are the frozen tet_stress_gates_frozen_v1 values; its --target static control fails twist_tracking (1.571 rad). Extended by P10d PR3 (Claude decision for the new feature tet-preconditioner-sgs, pending user review; P10d PR-03 section 4.5): tet-twist-sgs, the 40x4x4 beam with the schedule of tet-twist-short and the frozen SGS method, measured at 05716e30e: 7 Stopped steps in the hold (P10d-NUM-01), so stopped_steps <= 7 + max(50%, 3) = 10; pcg_iterations_per_newton 43.7 against 81.6 for its --preconditioner block_jacobi control, so the limit is their midpoint 62.7 (the control fails it); the other limits are those of tet-twist-short. Extended by P10d PR4 (Claude decision for the new feature tet-preconditioner-chebyshev, pending user review; P10d PR-04 section 4.5): tet-twist-chebyshev, the case of tet-twist-sgs with the frozen Chebyshev method (degree 5), measured at a9fbfc913: 9 Stopped steps in the hold (P10d-NUM-01), so stopped_steps <= 9 + max(50%, 3) = 13; pcg_iterations_per_newton 28.5 against 81.6 for its --preconditioner block_jacobi control, so the limit is their midpoint 55.1 (the control fails it); the other limits are those of tet-twist-short. cloth-orthotropic added on 2026-12-25 with P13 PR6 (new feature, gates of its own recipe; Claude's decision, pending the user's review, evidence in dev/monolithic/P13/PR-06.md). cloth-swing-short added on 2026-12-25 with P13 PR7 (new feature, gates of its own recipe; Claude's decision, pending the user's review, evidence in dev/monolithic/P13/PR-07.md). cloth-clamp-short added on 2026-12-28 with P13 PR5b (new feature, gates of its own recipe; Claude's decision, pending the user's review, evidence in dev/monolithic/P13/PR-05.md). Extended by P14 PR1 (Claude decision for the new feature tet-volume-average, pending user review; P14 PR-01): tactile-press-short, the frozen E1 press of the ball into the gel at a Poisson's ratio of 0.49, whole; the limits are the frozen tactile_layer_gates_frozen_v1 values; its control leaves out volume_average and locks (depth error -18.3 % on trunk b92c59f93). Extended by P14 PR3a (Claude decision for the new feature contact-pair-stiffness, pending user review; P14 PR-03a): tactile-stiffness-short, the frozen E1T press at a Poisson's ratio of 0.45 with the gel stiffness in the per-side table, whole; the limits are the frozen tactile_layer_gates_frozen_v1 values; its control leaves out stiffness_table and presses with the default, 100 times softer. Extended by P14 PR3b (Claude decision for the new feature contact-projected-area, pending user review; P14 PR-03b): tactile-punch-short, the frozen E1b flat punch on the rigid plane at the four bench loads, whole; the limits are the frozen tactile_layer_gates_frozen_v1 values; its control leaves out projected_area and lets the wall carry load.",
+ "note": "Stage TT pr tier feature short E2E cases (PRD section 4), approved and frozen by the user on 2026-12-07 (dev/monolithic/TT/TT-3.md). Measured on trunk content at W 22707c19: every case passes and every feature_off control fails at least one gate. Limits are the stage frozen gates where one exists; set at approval: stopped_steps = trunk measured + max(50%, 3); fist-self penetration_self_m 0.004 (trunk 3.16 mm, P9d-SELF-01; the frozen 0.0008 stays the P9d stage gate); cloth-point-cloud layer_separation_m 0.004 (half of trunk 8.2 mm; P9b set no gate); rigid-stack-short 120 steps (its control hard-fails at step 131). Never loosened to obtain PASS; changes need the user's approval. Revised in place by the user's decisions of 2026-12-07 after the TT-3 review, before any accepted record: rigid-stack-short gates the layer loads over its last 10 steps (layer_load_error <= 0.05, the recipe's support_relative) instead of force_balance_relative (identically 0: the solver stores each pair's wrench as f and -f); floating-hold and convex-capsule-drop require grasp_table_pairs >= 1 and fist-self root_rows_contact_force_max_n <= 0 (P9d gate_verdict checks). Extended by P10d PR1 (Claude decision for the new feature tet-moving-boundary, pending user review; P10d PR-01 section 5): tet-twist-short, measured at 3085cfedf: 9 Stopped steps, all in the hold at pi/2 (the FP32 criterion floor P10d-NUM-01; FP64 converges there), so stopped_steps <= 9 + max(50%, 3) = 13; the other limits are the frozen tet_stress_gates_frozen_v1 values; its --target static control fails twist_tracking (1.571 rad). Extended by P10d PR3 (Claude decision for the new feature tet-preconditioner-sgs, pending user review; P10d PR-03 section 4.5): tet-twist-sgs, the 40x4x4 beam with the schedule of tet-twist-short and the frozen SGS method, measured at 05716e30e: 7 Stopped steps in the hold (P10d-NUM-01), so stopped_steps <= 7 + max(50%, 3) = 10; pcg_iterations_per_newton 43.7 against 81.6 for its --preconditioner block_jacobi control, so the limit is their midpoint 62.7 (the control fails it); the other limits are those of tet-twist-short. Extended by P10d PR4 (Claude decision for the new feature tet-preconditioner-chebyshev, pending user review; P10d PR-04 section 4.5): tet-twist-chebyshev, the case of tet-twist-sgs with the frozen Chebyshev method (degree 5), measured at a9fbfc913: 9 Stopped steps in the hold (P10d-NUM-01), so stopped_steps <= 9 + max(50%, 3) = 13; pcg_iterations_per_newton 28.5 against 81.6 for its --preconditioner block_jacobi control, so the limit is their midpoint 55.1 (the control fails it); the other limits are those of tet-twist-short. cloth-orthotropic added on 2026-12-25 with P13 PR6 (new feature, gates of its own recipe; Claude's decision, pending the user's review, evidence in dev/monolithic/P13/PR-06.md). cloth-swing-short added on 2026-12-25 with P13 PR7 (new feature, gates of its own recipe; Claude's decision, pending the user's review, evidence in dev/monolithic/P13/PR-07.md). cloth-clamp-short added on 2026-12-28 with P13 PR5b (new feature, gates of its own recipe; Claude's decision, pending the user's review, evidence in dev/monolithic/P13/PR-05.md). Extended by P14 PR1 (Claude decision for the new feature tet-volume-average, pending user review; P14 PR-01): tactile-press-short, the frozen E1 press of the ball into the gel at a Poisson's ratio of 0.49, whole; the limits are the frozen tactile_layer_gates_frozen_v1 values; its control leaves out volume_average and locks (depth error -18.3 % on trunk b92c59f93). Extended by P14 PR3a (Claude decision for the new feature contact-pair-stiffness, pending user review; P14 PR-03a): tactile-stiffness-short, the frozen E1T press at a Poisson's ratio of 0.45 with the gel stiffness in the per-side table, whole; the limits are the frozen tactile_layer_gates_frozen_v1 values; its control leaves out stiffness_table and presses with the default, 100 times softer. Extended by P14 PR3b (Claude decision for the new feature contact-projected-area, pending user review; P14 PR-03b): tactile-punch-short, the frozen E1b flat punch on the rigid plane at the four bench loads, whole; the limits are the frozen tactile_layer_gates_frozen_v1 values; its control leaves out projected_area and lets the wall carry load. Extended by P14 PR2b (Claude decision for the new feature tet-link-attachment, pending user review; P14 PR-02b): tactile-finger-short, the E2F finger, whole: a flat gel pad bonded to a driven link presses a fixed block and drags over it, forth and back; the limits are those of tactile_layer_e2f_gates_frozen_v1; its control leaves out attachment, so the pad only lies on the block.",
  "cases": [
   {
    "id": "floating-hold",
@@ -808,6 +808,71 @@
     },
     "side_share": {
      "limit": 0.005,
+     "op": "le"
+    }
+   }
+  },
+  {
+   "id": "tactile-finger-short",
+   "precision": "fp32",
+   "steps": 380,
+   "family": "tactile-layer",
+   "scene": "E2F",
+   "recipe": "scripts/monolithic_reference/fixtures/tactile_layer_e2f_frozen_v1.json",
+   "variant": "block",
+   "gates_file": "scripts/monolithic_reference/fixtures/tactile_layer_e2f_gates_frozen_v1.json",
+   "feature_off": {
+    "without": [
+     "attachment"
+    ]
+   },
+   "inputs": {
+    "scripts/monolithic_reference/fixtures/tactile_layer_e2f_frozen_v1.json": "a291c6d8fe4be4137852863dee73948c306e70317ac1d55697b0c430c8331f9d",
+    "scripts/monolithic_reference/fixtures/tactile_layer_e2f_gates_frozen_v1.json": "4a221823a0bd82661de9975af101ebbb05d08508e6a1368e3f908463bd64bfbf"
+   },
+   "gates": {
+    "hard_failures": {
+     "limit": 0,
+     "op": "le"
+    },
+    "stopped_steps": {
+     "limit": 0,
+     "op": "le"
+    },
+    "min_det_f": {
+     "limit": 0.2,
+     "op": "ge"
+    },
+    "bond": {
+     "limit": 1.0,
+     "op": "le"
+    },
+    "reaction": {
+     "limit": 0.001,
+     "op": "le"
+    },
+    "elastic": {
+     "limit": 0.001,
+     "op": "le"
+    },
+    "drive": {
+     "limit": 0.001,
+     "op": "le"
+    },
+    "slip": {
+     "limit": 0.01,
+     "op": "le"
+    },
+    "stick": {
+     "limit": 0.5,
+     "op": "ge"
+    },
+    "penetration": {
+     "limit": 0.01,
+     "op": "le"
+    },
+    "midplane": {
+     "limit": 1.0,
      "op": "le"
     }
    }

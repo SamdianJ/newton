@@ -260,6 +260,7 @@ class ContactSamples:
         _self_pairs=frozenset(),
         _self_box_spacing=None,
         box_sample_spacing=None,
+        _bonded_faces=None,
     ):
         if type(_expand_support) is not bool:
             raise ValueError("Contact support expansion mode must be boolean")
@@ -358,8 +359,9 @@ class ContactSamples:
             tet_targets = _canonical_shapes(actors, np.flatnonzero(flags & int(ShapeFlags.COLLIDE_PARTICLES)))
         particle_world = model.particle_world.numpy() if _materials is not None else None
         for face, tri in enumerate(triangles):
-            if face in cloth_faces:
+            if face in cloth_faces or (_bonded_faces is not None and _bonded_faces.dropped[face]):
                 continue
+            link = -1 if _bonded_faces is None else int(_bonded_faces.links[face])
             for slot in range(3):
                 for target in tet_targets:
                     if _materials is not None:
@@ -378,6 +380,9 @@ class ContactSamples:
                     for col, j in support.get(int(bodies[target]), ()):
                         cols.append(col)
                         sels.append((1, j))
+                    for col, j in support.get(link, ()):
+                        cols.append(col)
+                        sels.append((0, j))
                     append(
                         -1,
                         target,

@@ -29,13 +29,13 @@ from newton.tests.test_monolithic_solver_actor_contacts import CASE, contact_sce
 from newton.tests.test_monolithic_solver_coupled import snapshot
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
-# Frozen schema version 7: name -> (binding, unit, frame). A change here needs a new schema version. Version 2
+# Frozen schema version 9: name -> (binding, unit, frame). A change here needs a new schema version. Version 2
 # (P9e K8) added tet_element_tet and pair_tet to version 1; version 3 (P9e PR3b) the tet contact state fields;
 # version 4 (P9f PR3b) the angular friction pair fields; version 5 (#16, P11, merged after P9f) contact_gap
 # and contact_normal_force; version 6 (P10d PR1) tet_fixed_particles and tet_target_position; version 7
-# (P13 PR5b) cloth_fixed_particles and cloth_target_position. A stage merged later takes the next number
-# (user 2026-11-29).
-FIELDS_V7 = {
+# (P13 PR5b) cloth_fixed_particles and cloth_target_position; version 9 (P14 PR2b) the attachment fields
+# (stage P10e's records use 8). A stage merged later takes the next number (user 2026-11-29).
+FIELDS_V9 = {
     "joint_q": ("state", "joint", "joint"),
     "joint_qd": ("state", "joint_rate", "joint"),
     "particle_q": ("state", "m", "world"),
@@ -68,6 +68,12 @@ FIELDS_V7 = {
     "tet_target_position": ("last_evaluation", "m", "world"),
     "cloth_fixed_particles": ("static", "1", "particle"),
     "cloth_target_position": ("last_evaluation", "m", "world"),
+    "attachment_particles": ("static", "1", "particle"),
+    "attachment_group": ("static", "1", "particle"),
+    "attachment_tet": ("static", "1", "none"),
+    "attachment_body": ("static", "1", "none"),
+    "attachment_faces_without_contact": ("static", "1", "none"),
+    "attachment_wrench": ("state", "N|N m", "world"),
     "contact_identity": ("last_evaluation", "1", "none"),
     "contact_source": ("last_evaluation", "1", "none"),
     "contact_target": ("last_evaluation", "1", "none"),
@@ -86,8 +92,9 @@ FIELDS_V7 = {
     "angular_pair_rotation": ("last_evaluation", "rad", "world"),
     "angular_pair_torque": ("last_evaluation", "N m", "world"),
 }
-ANGULAR = tuple(name for name in FIELDS_V7 if name.startswith("angular_"))
-STEP_BOUND = {name for name, (binding, _, _) in FIELDS_V7.items() if binding in ("last_evaluation", "derived")}
+ATTACHMENT = tuple(name for name in FIELDS_V9 if name.startswith("attachment_"))
+ANGULAR = tuple(name for name in FIELDS_V9 if name.startswith("angular_"))
+STEP_BOUND = {name for name, (binding, _, _) in FIELDS_V9.items() if binding in ("last_evaluation", "derived")}
 
 
 def chain(device, precision="fp64", *, graph=False, mode="production"):
@@ -109,10 +116,10 @@ def precisions():
 
 
 def test_schema_stable(test, device):
-    """Freeze schema version 7 (P9e: 2 added tet_element_tet and pair_tet, 3 the tet contact state fields; P9f: 4 the
+    """Freeze schema version 9 (P9e: 2 added tet_element_tet and pair_tet, 3 the tet contact state fields; P9f: 4 the
     angular friction pair fields and the angular_cancelled_pairs scalar; P11 (#16): 5 the per-contact gap and normal
-    force; P10d: 6 the fixed tet vertices and their targets; P13: 7 those of the cloth) and round-trip it through
-    disk."""
+    force; P10d: 6 the fixed tet vertices and their targets; P13: 7 those of the cloth; P14: 9 the bonded tet
+    vertices) and round-trip it through disk."""
     shapes = {}
     for precision in precisions():
         with test.subTest(precision=precision):
@@ -120,18 +127,20 @@ def test_schema_stable(test, device):
             step_chain(run, state, control, 0)
             result = inspection.capture(run, state)
             schema, arrays = result["schema"], result["arrays"]
-            test.assertEqual(schema["schema_version"], 7)
-            test.assertEqual(inspection.SCHEMA_VERSION, 7)
+            test.assertEqual(schema["schema_version"], 9)
+            test.assertEqual(inspection.SCHEMA_VERSION, 9)
             for name in ("tet_contact_particle_force", "tet_contact_summary"):
                 test.assertEqual(schema["absent"][name], "tet contact not enabled")
             for name in ANGULAR:
                 test.assertEqual(schema["absent"][name], "angular friction not enabled")
+            for name in ATTACHMENT:
+                test.assertEqual(schema["absent"][name], "tet_attachment not enabled")
             test.assertIsNone(schema["scalars"]["angular_cancelled_pairs"])
             names = set(schema["fields"]) | set(schema["absent"])
-            test.assertEqual(names, set(FIELDS_V7))
+            test.assertEqual(names, set(FIELDS_V9))
             test.assertEqual(set(schema["fields"]), set(arrays))
             for name, spec in schema["fields"].items():
-                test.assertEqual((spec["binding"], spec["unit"], spec["frame"]), FIELDS_V7[name], name)
+                test.assertEqual((spec["binding"], spec["unit"], spec["frame"]), FIELDS_V9[name], name)
                 for key in ("dtype", "shape", "meaning", "source", "valid_when"):
                     test.assertIn(key, spec, name)
                 test.assertEqual(spec["dtype"], str(arrays[name].dtype), name)
@@ -139,7 +148,7 @@ def test_schema_stable(test, device):
             for key in ("precision", "device", "configuration", "layout", "step_generation", "role"):
                 test.assertIn(key, schema)
             for name, spec in schema["fields"].items():
-                binding = FIELDS_V7[name][0]
+                binding = FIELDS_V9[name][0]
                 expected_role = "published" if binding in ("last_evaluation", "derived") else binding
                 test.assertEqual(spec["role"], expected_role, name)
                 if binding in ("last_evaluation", "derived"):
@@ -675,7 +684,7 @@ def test_tet_contact_capture(test, device):
     for name in ("tet_contact_particle_force", "tet_contact_summary"):
         test.assertNotIn(name, schema["absent"])
         spec = schema["fields"][name]
-        test.assertEqual((spec["binding"], spec["unit"], spec["frame"]), FIELDS_V7[name])
+        test.assertEqual((spec["binding"], spec["unit"], spec["frame"]), FIELDS_V9[name])
         test.assertIn("tet_contact enabled", spec["valid_when"])
         np.testing.assert_array_equal(arrays[name], getattr(history, name).numpy())
     test.assertIn("tet-tet", schema["fields"]["tet_contact_summary"]["meaning"])
@@ -704,7 +713,7 @@ def test_several_tets_capture(test, device):
     test.assertTrue(run.last_stats.converged, run.last_stats)
     result = inspection.capture(run, state)
     schema, arrays = result["schema"], result["arrays"]
-    test.assertEqual(schema["schema_version"], 7)
+    test.assertEqual(schema["schema_version"], 9)
     # Element -> tet from rest positions (grid 0 near x = 0, grid 1 near x = 0.1), independent of the solver tables.
     centers = model.particle_q.numpy()[model.tet_indices.numpy()][:, :, 0].mean(axis=1)
     element_tet = np.where(centers < 0.05, 0, 1)
@@ -742,6 +751,53 @@ def test_several_tets_capture(test, device):
         )
 
 
+def test_attachment_capture(test, device):
+    """With bonded tets the capture exports their vertices, links and wrenches and names the faces without contact."""
+    from newton.tests.test_monolithic_tet_attachment import (  # noqa: PLC0415
+        DT,
+        advance,
+        bonded_scene,
+        coordinates,
+        make_solver,
+    )
+    from newton.tests.test_monolithic_tet_attachment_contact import CONTACT, box_beside, quiet  # noqa: PLC0415
+
+    model, attachments, density = bonded_scene(
+        device, "mixed", cells=(1, 1, 1), gels=2, joint_q=coordinates("mixed"), add=box_beside("world")
+    )
+    run = quiet(make_solver, model, attachments, density, **CONTACT)
+    state = advance(run, run.create_state(dt=DT), 1)
+    result = inspection.capture(run, state)
+    schema, arrays = result["schema"], result["arrays"]
+    for name in ATTACHMENT:
+        test.assertNotIn(name, schema["absent"])
+        spec = schema["fields"][name]
+        test.assertEqual((spec["binding"], spec["unit"], spec["frame"]), FIELDS_V9[name])
+        test.assertIn("tet_attachment enabled", spec["valid_when"])
+    wrenches = run.get_attachment_wrenches(state)
+    np.testing.assert_array_equal(arrays["attachment_tet"], wrenches["tet"])
+    np.testing.assert_array_equal(arrays["attachment_body"], wrenches["body"])
+    np.testing.assert_array_equal(
+        arrays["attachment_wrench"], np.concatenate((wrenches["force"], wrenches["moment"]), axis=1)
+    )
+    test.assertGreater(np.abs(arrays["attachment_wrench"]).min(axis=0).max(), 0.0)
+    links = {}
+    for entry in attachments:
+        links.update(dict.fromkeys(map(int, entry["particles"]), entry["body"]))
+    found = arrays["attachment_body"][arrays["attachment_group"]]
+    test.assertEqual(dict(zip(arrays["attachment_particles"].tolist(), found.tolist(), strict=True)), links)
+    # The tet of a bonded vertex is the tet of the elements around it.
+    elements = model.tet_indices.numpy()
+    for particle, group in zip(arrays["attachment_particles"], arrays["attachment_group"], strict=True):
+        around = arrays["tet_element_tet"][(elements == particle).any(axis=1)]
+        test.assertEqual(set(around.tolist()), {int(arrays["attachment_tet"][group])})
+    whole = np.isin(model.tri_indices.numpy(), arrays["attachment_particles"]).all(axis=1)
+    test.assertTrue(whole.any())
+    np.testing.assert_array_equal(arrays["attachment_faces_without_contact"], np.flatnonzero(whole))
+    # det F of the published step includes the step of the bonded vertices.
+    test.assertEqual(float(arrays["tet_det_f"].min()), run.last_stats.min_det_f)
+
+
 def test_angular_friction_capture(test, device):
     """T16: with angular friction the pair fields hold the final evaluation's values, the torques are opposite on
     the two ends, unpublished steps list the step-bound fields as absent, and capturing after every step leaves
@@ -759,7 +815,7 @@ def test_angular_friction_capture(test, device):
     _spin(run, state, (0.0, 0.0, 2.0))
     unpublished = inspection.capture(run, state)["schema"]["absent"]
     for name in ANGULAR:
-        if FIELDS_V7[name][0] == "last_evaluation":
+        if FIELDS_V9[name][0] == "last_evaluation":
             test.assertIn("not the published step", unpublished[name], name)
     run.step(state, state, control, dt=0.002)
     result = inspection.capture(run, state)
@@ -876,6 +932,7 @@ for function in (
     test_several_tets_capture,
     test_tet_contact_capture,
     test_predictor_fallback_scalar,
+    test_attachment_capture,
     test_angular_friction_capture,
     test_angular_cancelled_pair_capture,
 ):

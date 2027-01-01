@@ -315,21 +315,30 @@ class ContactFriction:
             raise ValueError(f"Contact sample {int(samples[n])}: triangle {int(faces[n])} belongs to no tet body")
         return bodies
 
-    def legacy_mu(self, triangles, shapes):
+    def legacy_mu(self, triangles, shapes, keep=None):
         """Friction coefficient of each legacy tet sample, see :meth:`legacy_values`."""
-        return self.legacy_values(triangles, shapes, lambda a, b: self.pair(a, b)[0])
+        return self.legacy_values(triangles, shapes, lambda a, b: self.pair(a, b)[0], keep)
 
-    def legacy_values(self, triangles, shapes, pair):
+    def legacy_values(self, triangles, shapes, pair, keep=None):
         """``pair(tet side, shape side)`` of each legacy tet sample, in the legacy table's order: each of the
-        ``triangles`` (Model triangle ids), its three quadrature slots, then every target of ``shapes``."""
+        ``triangles`` (Model triangle ids), its three quadrature slots, then every target of ``shapes``. ``keep``
+        marks the samples that exist; pairs without any are not resolved."""
         shapes = np.asarray(shapes, dtype=np.int64)
         triangles = np.asarray(triangles, dtype=np.int64)
         bodies = self._tet_body(triangles, np.arange(len(triangles)) * 3 * len(shapes))
         sides = [("tet", k) for k in range(self._tet_count)] or [("tet",)]
-        table = np.array([[pair(side, ("shape", int(s))) for s in shapes] for side in sides]).reshape(
-            len(sides), len(shapes)
-        )
-        return np.repeat(table[bodies], 3, axis=0).reshape(-1)
+        met = np.ones((len(sides), len(shapes)), dtype=bool)
+        if keep is not None:
+            existing = keep.reshape(len(triangles), 3, len(shapes)).any(axis=1)
+            met = np.array([existing[bodies == side].any(axis=0) for side in range(len(sides))])
+        table = np.array(
+            [
+                [pair(side, ("shape", int(s))) if met[i, j] else 0.0 for j, s in enumerate(shapes)]
+                for i, side in enumerate(sides)
+            ]
+        ).reshape(len(sides), len(shapes))
+        values = np.repeat(table[bodies], 3, axis=0).reshape(-1)
+        return values if keep is None else values[keep]
 
     def cloth_table(self, *, inter=True):
         """Point-cloud friction coefficient of each (cloth input, cloth input) pair, row-major.

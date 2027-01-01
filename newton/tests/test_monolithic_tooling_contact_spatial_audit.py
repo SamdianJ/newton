@@ -166,6 +166,47 @@ def test_owned_sdf_contract(test, device):
     verify_contract(pooled, spatial)
 
 
+def test_attachment_contract(test, device):
+    """Bonded tets leave samples out of the full product: the complete and the spatial route keep the same ones, and
+    their steps agree."""
+    from newton.tests.test_monolithic_tet_attachment import (  # noqa: PLC0415
+        advance,
+        bonded_scene,
+        coordinates,
+        make_solver,
+        moving_state,
+    )
+    from newton.tests.test_monolithic_tet_attachment_contact import (  # noqa: PLC0415
+        CONTACT,
+        STILL,
+        box_beside,
+        quiet,
+    )
+    from scripts.monolithic_reference.contact_routes import pooled_audit_route  # noqa: PLC0415
+
+    model, attachments, density = bonded_scene(
+        device, "mixed", cells=(1, 1, 1), gels=2, joint_q=coordinates("mixed"), add=box_beside("world", overlap=2e-4)
+    )
+    with pooled_audit_route():
+        pooled = quiet(make_solver, model, attachments, density, **CONTACT)
+    spatial = quiet(make_solver, model, attachments, density, **CONTACT)
+    contract = verify_contract(pooled, spatial)
+    faces, keep = len(pooled._contact.triangles), spatial._contact.legacy_keep
+    test.assertLess(contract["enumeration"]["legacy"], 3 * faces)
+    test.assertEqual(contract["enumeration"]["legacy"], np.count_nonzero(keep))
+    forces = []
+    for run in (pooled, spatial):
+        state = advance(run, moving_state(run, model, STILL["mixed"]), 1)
+        forces.append(state._monolithic_coupled.contact_particle_force.numpy())
+    test.assertGreater(np.abs(forces[0]).max(), 1e-3)
+    np.testing.assert_allclose(forces[1], forces[0], rtol=0, atol=1e-9 * np.abs(forces[0]).max())
+    first, last = np.flatnonzero(keep)[0], np.flatnonzero(~keep)[-1]
+    with patch.object(spatial._contact, "legacy_keep", keep.copy()):
+        spatial._contact.legacy_keep[[first, last]] = False, True
+        with test.assertRaises(ValueError):
+            verify_contract(pooled, spatial)
+
+
 class TestContactSpatialAudit(unittest.TestCase):
     pass
 
@@ -177,6 +218,7 @@ for _device in get_test_devices():
         "test_spatial_capacity_audit",
         "test_owned_geometry_contract",
         "test_owned_sdf_contract",
+        "test_attachment_contract",
     ):
         add_function_test(TestContactSpatialAudit, _name, globals()[_name], devices=[_device])
 

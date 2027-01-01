@@ -1,13 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Judge the tactile layer presses recorded by ``run_tactile_layer`` (P14 E1, E1T, E1b).
+"""Judge the tactile layer scenes recorded by ``run_tactile_layer`` (P14 E1, E1T, E1b, E2F).
 
     python -m scripts.monolithic_reference.tactile_layer_criteria E1 <run dir> ... --gates <json> --reference <json> \\
         --control <run dir> ... --output <json>
 
 The judge binds every run to its commit, recipe, gates and reference table, rebuilds the scene from the recipe, and
-recomputes each gate from the stored frames, step rows and contact samples:
+recomputes each gate from the stored frames, step rows and contact samples. The gates of the driven finger (E2F) are
+in ``tactile_finger_criteria`` and need no reference table; those of a press are:
 
 - ``depth``: the travel at the end of a hold against the finite element reference (gel) or load / (stiffness x flat
   area of the punch mesh) (plane);
@@ -23,7 +24,9 @@ The verdict is REFUSED for a record that is not bound, FAIL for a failed or miss
 PASS_DIAGNOSTIC outside the acceptance configuration (FP32, CUDA production graphs, frozen files, all features, clean
 judge of the same commit, every negative control) and PASS otherwise. A ``report_only`` variant is evaluated and
 never judged. A control leaves out one feature of one variant. It must be a complete run that fails the gate the
-feature serves, in the stated direction, and passes every other gate except those listed with it.
+feature serves, in the stated direction, and passes every other gate except those listed with it. Where ``stopped`` is
+listed (scenes with pads on links only), the control must fail its gate before the first step that stops, because a step
+without convergence explains nothing, and no more than one step, or ``MOST_STOPPED`` of them, may stop.
 """
 
 import argparse
@@ -35,8 +38,10 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from . import tactile_finger_criteria as finger
 from .cloth_contact_run import _plain, write_json
 from .run_tactile_layer import enabled_features, frame_steps
+from .tactile_finger_scenes import SCENES as FINGER_SCENES
 from .tactile_layer_scenes import feature_options, gel_slab, punch_mesh, scheduled_load, travel
 from .tactile_reference import SCHEMA as REFERENCE_SCHEMA
 from .tactile_reference import row_input
@@ -55,7 +60,8 @@ from .tet_stress_criteria import (
 from .tet_stress_scenes import lame, tet_volumes
 
 SCHEMA = "tactile-layer-criteria/1"
-SCENES = ("E1", "E1T", "E1b")
+PRESSES = ("E1", "E1T", "E1b")
+SCENES = (*PRESSES, *FINGER_SCENES)
 ARGUMENTS = frozenset(("recipe", "variant", "without", "precision", "device", "graph", "max_steps", "output"))
 GATES = {
     "gel": ("stopped", "min_det_f", "settled", "balance", "depth"),
@@ -66,6 +72,8 @@ GATE_FIELDS = frozenset(
     " reference_own_error same_travel controls".split()
 )
 PUBLISHED = ("CONVERGED", "STOPPED_ACCEPTED")
+MOST_STOPPED = 0.01
+"""Share of the steps of a control that may be published without convergence where the gates allow any."""
 DIRECTIONS = {"shallow": -1, "deep": 1}
 CANONICAL = "scripts/monolithic_reference/fixtures/tactile_layer_{}_frozen_v\\d+\\.json"
 
@@ -107,7 +115,13 @@ def variant_of(run):
     return name, (recipe.get("variants") or {}).get(name)
 
 
+def on_finger(recipe):
+    return recipe.get("scene") in FINGER_SCENES
+
+
 def planned_steps(recipe, spec):
+    if on_finger(recipe):
+        return finger.planned_steps(recipe, spec)
     return len(spec["loads_n"]) * (int(recipe["ramp_steps"]) + int(recipe["hold_steps"]))
 
 
@@ -148,7 +162,7 @@ def binding_problems(run, gates_path):
     ):
         problems.append(("CONFIGURATION_MISMATCH", "precision, device or variant differs from the arguments"))
     problems += option_problems(manifest.get("solver_options") or {}, recipe, spec, features)
-    return problems + scene_problems(run.topology, recipe, spec)
+    return problems + scene_problems(run.topology, recipe, spec, features)
 
 
 def _committed_file(source, sha, path, label):
@@ -161,6 +175,8 @@ def _committed_file(source, sha, path, label):
 
 def option_problems(reported, recipe, spec, features):
     """The options the solver reports are those the features ask for."""
+    if on_finger(recipe):
+        return finger.option_problems(reported, recipe, spec, features)
     wanted = feature_options(features, spec, stiffness=float(spec["contact_stiffness_pa_m"]))
     expected = {
         "alignment_policy": wanted.get("alignment_policy", "guard"),
@@ -180,8 +196,10 @@ def option_problems(reported, recipe, spec, features):
     ]
 
 
-def scene_problems(topology, recipe, spec):
-    """The recorded meshes, material and timing are those the recipe describes."""
+def scene_problems(topology, recipe, spec, features=None):
+    """The recorded meshes, material and timing are those the recipe describes; the bond of a finger is a feature."""
+    if on_finger(recipe):
+        return finger.scene_problems(topology, recipe, spec, features or {})
     if topology is None:
         return [("SCENE_MISMATCH", "the record has no topology")]
     checks = {
@@ -236,6 +254,8 @@ def record_problems(run):
         problems.append(f"the summary lists the stopped steps {listed}, the rows {stopped_steps(run)}")
     if counts["HARD_FAILURE"] != (summary.get("status") == "HARD_FAILURE") and rows:
         problems.append(f"{counts['HARD_FAILURE']} hard failure rows in a {summary.get('status')} run")
+    if on_finger(recipe):
+        return problems + finger.record_problems(run, spec)
     ramp, hold, loads = int(recipe["ramp_steps"]), int(recipe["hold_steps"]), spec["loads_n"]
     if any(type(r.get("step")) is not int or not 1 <= r["step"] <= planned_steps(recipe, spec) for r in rows):
         return [*problems, "a step row lies outside the load schedule"]
@@ -374,6 +394,8 @@ def reference_problems(run, gates, reference):
     """Gel loads of the run without a reference row of the same input, or with one that is not accurate enough."""
     recipe, (name, spec) = run.manifest.get("recipe") or {}, variant_of(run)
     problems = []
+    if on_finger(recipe):
+        return problems
     for load in spec["loads_n"] if spec is not None and spec.get("target", "gel") == "gel" else ():
         try:
             own = reference_depth(reference, recipe, name, load)[1]
@@ -388,6 +410,9 @@ def reference_problems(run, gates, reference):
 def evaluate_run(run, gates, reference):
     """Gate results, per-load diagnostics and gates that cannot be evaluated, of one bound run."""
     recipe, (name, spec) = run.manifest["recipe"], variant_of(run)
+    if on_finger(recipe):
+        pad = Gel(run.topology, run.manifest["features"].get("volume_average", False))
+        return finger.evaluate_run(run, gates, spec, pad, len(stopped_steps(run)))
     target = spec.get("target", "gel")
     results, missing, levels = {}, {}, []
 
@@ -444,6 +469,7 @@ def evaluator_identity():
     """Hashes of the judge and the modules it uses, its commit, tree status and newton import."""
     here = Path(__file__).resolve()
     names = ("run_tactile_layer", "tactile_layer_scenes", "tactile_reference", "tet_stress_criteria")
+    names += ("tactile_finger_scenes", "tactile_finger_criteria")
     names += ("tet_contact_criteria", "tet_stress_scenes", "cloth_contact_run", "run_tet_contact")
     files = [here, *(here.with_name(f"{name}.py") for name in names)]
     status, head = _git(here.parents[2], "status", "--porcelain", "--", *map(str, files)), None
@@ -485,13 +511,40 @@ def _same_setup(run, other):
     return None if versions[0] == versions[1] else f"environment: {versions[0]} and {versions[1]}"
 
 
-def control_faults(run, wanted, results, missing):
-    """Why a control shows nothing: not finished, not evaluated, or failing more than the gate it is meant to fail."""
+def until_stop(run):
+    """The part of a run before its first step that was published without convergence."""
+    first = min(stopped_steps(run))
+    kept = int(np.searchsorted(run.frames["step"], first))
+    before = {
+        "steps": [row for row in run.steps if row["step"] < first],
+        "frames": {key: value[:kept] for key, value in run.frames.items()},
+        "samples": run.samples[: kept - 1],
+    }
+    return SimpleNamespace(**vars(run) | before)
+
+
+def control_stops(run, wanted, gates, reference):
+    """The steps of a control that stopped, and its gate over the part of the run before the first of them."""
+    steps, early = stopped_steps(run), None
+    if steps and on_finger(run.manifest["recipe"]):
+        early = evaluate_run(until_stop(run), gates, reference)[0].get(wanted["gate"])
+    return {"steps": steps, "before": early}
+
+
+def control_faults(run, wanted, results, missing, record):
+    """Why a control shows nothing: not finished, not evaluated, failing more than the gate it is meant to fail, failing
+    that gate only once a step has stopped (``control_stops`` in ``record``), or stopping too often."""
     faults = [] if run.summary.get("status") == "COMPLETE" else [f"run status {run.summary.get('status')}"]
     faults += [f"{key}: {text}" for key, text in missing.items()]
     faults += [f"{key} is {gate['value']}" for key, gate in results.items() if not np.isfinite(gate["value"])]
     allowed = {wanted["gate"], *wanted.get("also", [])}
     faults += [f"{key} fails as well" for key, gate in results.items() if not gate["pass"] and key not in allowed]
+    if not faults and not results["stopped"]["pass"]:
+        stops, early = record["stopped"]["steps"], record["stopped"]["before"]
+        if early is None or early["pass"]:
+            faults.append(f"{wanted['gate']} does not fail before step {stops[0]}, which stopped")
+        if len(stops) > max(1, MOST_STOPPED * len(run.steps)):
+            faults.append(f"{len(stops)} of {len(run.steps)} steps stopped")
     return faults or ([] if wanted["gate"] in results else [f"no gate {wanted['gate']}"])
 
 
@@ -542,7 +595,8 @@ def judge_controls(controls, runs, gates_path, gates, reference, scene):
         if not problems:
             results, levels, missing = evaluate_run(run, gates, reference)
             record.update(gates=results, levels=levels, missing=missing)
-            gate, broken = results.get(key), control_faults(run, wanted, results, missing)
+            record["stopped"] = control_stops(run, wanted, gates, reference)
+            gate, broken = results.get(key), control_faults(run, wanted, results, missing, record)
             if broken:
                 problems += [("BROKEN_CONTROL", f"{run.directory}: {text}") for text in broken]
             elif gate["pass"]:
@@ -570,9 +624,13 @@ def judge_controls(controls, runs, gates_path, gates, reference, scene):
 
 
 def evaluate(scene, runs, gates_path, reference_path, controls=()):
-    """The criteria record of a scene."""
-    gates, reference = json.loads(Path(gates_path).read_text()), json.loads(Path(reference_path).read_text())
-    unknown = sorted(set(gates) - GATE_FIELDS)
+    """The criteria record of a scene; ``reference_path`` is None for a scene that is judged without a reference."""
+    on_pad = scene in FINGER_SCENES
+    if on_pad != (reference_path is None):
+        raise ValueError(f"{scene} is judged {'without' if on_pad else 'against'} a reference table")
+    gates = json.loads(Path(gates_path).read_text())
+    reference = None if on_pad else json.loads(Path(reference_path).read_text())
+    unknown = sorted(set(gates) - (finger.GATE_FIELDS if on_pad else GATE_FIELDS))
     if unknown:
         raise ValueError(f"Gates file has fields the judge does not understand: {unknown}")
     for wanted in (gates.get("controls") or {}).get(scene) or [None]:
@@ -580,11 +638,14 @@ def evaluate(scene, runs, gates_path, reference_path, controls=()):
             raise ValueError(f"The gates ask for no negative control of {scene}")
         if wanted["gate"] == "depth" and wanted.get("direction") not in DIRECTIONS:
             raise ValueError(f"The depth control {wanted} needs a direction: {sorted(DIRECTIONS)}")
-    if reference.get("schema") != REFERENCE_SCHEMA:
+        if not on_pad and "stopped" in wanted.get("also", []):
+            raise ValueError(f"A control of the press {scene} must not stop: its holds are judged as a whole")
+    if not on_pad and reference.get("schema") != REFERENCE_SCHEMA:
         raise ValueError(f"{reference_path} is not a {REFERENCE_SCHEMA} table")
     first, evaluator = runs[0].manifest, evaluator_identity()
     recipe, refusals, reasons = first.get("recipe") or {}, [], []
-    check_pairs(recipe, gates)
+    if not on_pad:
+        check_pairs(recipe, gates)
     for run in runs:
         if (run.manifest.get("recipe") or {}).get("scene") != scene:
             refusals.append(("WRONG_SCENE", f"{run.directory} is not an {scene} run"))
@@ -595,7 +656,7 @@ def evaluate(scene, runs, gates_path, reference_path, controls=()):
         reasons += [f"{run.directory.name}: {reason}" for reason in acceptance_problems(run)]
     if all(spec.get("report_only") for spec in (recipe.get("variants") or {}).values()):
         refusals.append(("NOTHING_JUDGED", "every variant of the recipe is report-only"))
-    if first.get("source") and first.get("source_sha"):
+    if first.get("source") and first.get("source_sha") and not on_pad:
         refusals += _committed_file(first["source"], first["source_sha"], reference_path, "MODIFIED_REFERENCE")
     if evaluator["newton"] != str(Path(__file__).resolve().parents[2] / "newton/__init__.py"):
         refusals.append(("FOREIGN_NEWTON", f"the judge imports newton from {evaluator['newton']}"))
@@ -605,8 +666,10 @@ def evaluate(scene, runs, gates_path, reference_path, controls=()):
     if recipe.get("status") != "frozen" or gates.get("status") != "frozen":
         reasons.append(f"recipe status {recipe.get('status')!r}, gates status {gates.get('status')!r}")
     paths = {"recipe": (first.get("recipe_path"), scene.lower())}
-    paths["gates"] = (repository_path(first.get("source") or ".", gates_path), "gates")
-    paths["reference"] = (repository_path(first.get("source") or ".", reference_path), "reference")
+    stem = f"{scene.lower()}_gates" if on_pad else "gates"
+    paths["gates"] = (repository_path(first.get("source") or ".", gates_path), stem)
+    if not on_pad:
+        paths["reference"] = (repository_path(first.get("source") or ".", reference_path), "reference")
     for kind, (path, stem) in paths.items():
         if not re.fullmatch(CANONICAL.format(stem), str(path)):
             reasons.append(f"{kind} path {path} is not the canonical frozen file")
@@ -668,7 +731,7 @@ def evaluate(scene, runs, gates_path, reference_path, controls=()):
         "precision": (first.get("arguments") or {}).get("precision"),
         "device": first.get("device"),
         "gates_file": {"path": str(gates_path), "sha256": _sha256(gates_path)},
-        "reference_file": {"path": str(reference_path), "sha256": _sha256(reference_path)},
+        "reference_file": None if on_pad else {"path": str(reference_path), "sha256": _sha256(reference_path)},
         "evaluator": evaluator,
         "record_sha256": {str(run.directory): record_digests(run.directory) for run in runs},
     }
@@ -679,7 +742,7 @@ def main(argv=None):
     parser.add_argument("scene", choices=SCENES)
     parser.add_argument("runs", type=Path, nargs="+")
     parser.add_argument("--gates", type=Path, required=True)
-    parser.add_argument("--reference", type=Path, required=True)
+    parser.add_argument("--reference", type=Path, help="reference table; required for a press, refused for a finger")
     parser.add_argument("--control", type=Path, nargs="+", default=[], help="runs with one feature left out")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)

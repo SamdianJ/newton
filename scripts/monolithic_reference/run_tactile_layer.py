@@ -1,16 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Record one variant of a tactile layer press (P14 E1, E1T, E1b); ``tactile_layer_criteria`` judges the record.
+"""Record one variant of a tactile layer scene (P14 E1, E1T, E1b, E2F); ``tactile_layer_criteria`` judges the record.
 
     python -m scripts.monolithic_reference.run_tactile_layer --recipe <json> --variant <name> \\
         --precision fp32|fp64 --device cuda:0 --graph [--without FEATURE ...] [--max-steps N] --output <new dir>
 
 ``--without`` leaves out features of the variant: the run of a negative control, or of a source that does not have
 the feature yet. The manifest binds the run as in ``run_tet_stress``: source identity at the start and the end, the
-recipe bytes, every argument, and the options the solver reports. Every attempted step writes a row; frames (the
-particles and the slide) are stored every ``frame_stride`` steps and at the end of every ramp and hold. At the end of
-every hold on a rigid plane the active contact samples are stored as well.
+recipe bytes, every argument, and the options the solver reports. Every attempted step writes a row; frames are
+stored every ``frame_stride`` steps and at the end of every phase of the schedule. The scene of the recipe decides what
+a frame holds and when the active contact samples are stored (``tactile_layer_scenes``, ``tactile_finger_scenes``).
 """
 
 import argparse
@@ -23,14 +23,15 @@ from pathlib import Path
 
 import numpy as np
 import warp as wp
-from newton.solvers.experimental.monolithic import inspection
 
 import newton
 
 from . import feature_verdict
 from .cloth_contact_run import _memory, _plain, publication, write_json
 from .run_tet_contact import step_row
-from .tactile_layer_scenes import FEATURES, PressScene
+from .tactile_finger_scenes import SCENES as FINGER_SCENES
+from .tactile_finger_scenes import FingerScene
+from .tactile_layer_scenes import FEATURES, PressScene, frame_steps  # noqa: F401 (frame_steps: the judge)
 
 SOURCE = Path(__file__).resolve().parents[2]
 REPORTED_OPTIONS = (
@@ -40,6 +41,7 @@ REPORTED_OPTIONS = (
     "normal_smoothing",
     "material_model",
     "friction_coefficient",
+    "friction_velocity_scale",
     "newton_max_iterations",
     "linear_max_iterations",
 )
@@ -58,13 +60,6 @@ def parse_arguments(argv=None):
     return parser.parse_args(argv)
 
 
-def frame_steps(ramp, hold, levels, stride, published):
-    """Steps of the stored frames up to ``published``: the stride, every phase end and the last step."""
-    ends = {level * (ramp + hold) + end for level in range(levels) for end in (ramp, ramp + hold)}
-    steps = {0, published} | {s for s in ends if s <= published} | set(range(0, published + 1, stride))
-    return sorted(steps)
-
-
 def enabled_features(recipe, variant, without):
     """The features of a variant that this run keeps; leaving out one it does not have is an error."""
     if variant not in recipe["variants"]:
@@ -81,48 +76,9 @@ def reported_options(solver):
     return {name: _plain(getattr(solver._options, name, None)) for name in REPORTED_OPTIONS}
 
 
-def topology(scene):
-    """Static arrays the judge recomputes everything from, read back from the Model."""
-    arrays = {"dt": np.asarray([scene.dt]), "start_gap": np.asarray([scene.gap])}
-    if scene.gel is not None:
-        materials, mass = scene.model.tet_materials.numpy().astype(float), scene.model.particle_mass.numpy()
-        arrays.update(
-            rest_positions=scene.model.particle_q.numpy().astype(float),
-            particle_mass=mass.astype(float),
-            tet_indices=scene.model.tet_indices.numpy().astype(np.int64),
-            tet_mu=materials[:, 0],
-            tet_lambda=materials[:, 1],
-            fixed=mass == 0,
-        )
-    if scene.indenter_points is not None:
-        arrays.update(indenter_points=scene.indenter_points, indenter_faces=scene.indenter_faces)
-    return arrays
-
-
-def frame(scene, step):
-    state = scene.state
-    record = {
-        "step": np.int64(step),
-        "joint_q": state.joint_q.numpy().astype(float).copy(),
-        "joint_qd": state.joint_qd.numpy().astype(float).copy(),
-    }
-    if scene.gel is not None:
-        record["x"] = state.particle_q.numpy().copy()
-    return record
-
-
-def contact_samples(scene):
-    """Active shape contact samples: identity, normal force [N] and the outward surface normal in the body frame."""
-    names = ["contact_identity", "contact_source", "contact_normal_force", "contact_gap"]
-    arrays = inspection.capture(scene.solver, scene.state, names)["arrays"]
-    identity = arrays["contact_identity"].astype(np.int64)
-    normals = scene.solver._contact._batch.all_samples.normals.numpy()[identity]
-    return {
-        "source_body": scene.model.shape_body.numpy()[arrays["contact_source"]],
-        "normal_force": arrays["contact_normal_force"].astype(float),
-        "gap": arrays["contact_gap"].astype(float),
-        "normal": normals.astype(float),
-    }
+def scene_type(recipe):
+    """The class that builds the recipe's scene."""
+    return FingerScene if recipe.get("scene") in FINGER_SCENES else PressScene
 
 
 def execute(args):
@@ -172,7 +128,7 @@ def execute(args):
     frames, seconds, stopped, samples = [], [], [], []
     try:
         start = time.perf_counter()
-        scene = PressScene(
+        scene = scene_type(recipe)(
             recipe,
             args.variant,
             features,
@@ -191,38 +147,36 @@ def execute(args):
             tet_count=int(scene.model.tet_count),
         )
         write_json(args.output / "manifest.json", manifest)
-        np.savez_compressed(args.output / "topology.npz", **topology(scene))
-        frames.append(frame(scene, 0))
+        np.savez_compressed(args.output / "topology.npz", **scene.topology())
+        frames.append(scene.frame(0))
         requested = min(args.max_steps or planned, planned)
-        period = scene.ramp + scene.hold
-        stored = set(frame_steps(scene.ramp, scene.hold, len(scene.loads), int(recipe["frame_stride"]), requested))
+        stored = set(scene.stored_steps(int(recipe["frame_stride"]), requested))
         with (args.output / "steps.jsonl").open("w") as stream:
             for step in range(1, requested + 1):
                 attempted += 1
                 generation = scene.solver.last_stats.step_generation
-                failure, start = None, time.perf_counter()
+                failure, start, record = None, time.perf_counter(), {}
                 try:
                     scene.step()
                     wp.synchronize_device(scene.model.device)
                 except Exception as exception:
                     failure = f"{type(exception).__name__}: {exception}"
                 elapsed = time.perf_counter() - start
-                stats, label, force = scene.solver.last_stats, "HARD_FAILURE", None
+                stats, label = scene.solver.last_stats, "HARD_FAILURE"
                 row = {"step": step, "load_n": scene.scheduled_load(step), "status": stats.status}
                 row.update(step_row(stats) if stats.step_generation > generation else {})
                 if failure is None:
                     forces = scene.solver.get_contact_forces(scene.state)
                     label = publication(stats, forces, previous_generation=generation)
-                    force = float(forces.joint_force[0])
-                    if not np.isfinite([force, *scene.state.joint_q.numpy()]).all():
-                        label, failure = "HARD_FAILURE", "non-finite force or slide position"
+                    record = scene.record(forces)
+                    if not all(np.isfinite(value).all() for value in record.values()):
+                        label, failure, record = "HARD_FAILURE", "non-finite force or slide position", {}
                 counts[label] += 1
                 row.update(
                     publication_status=label,
                     failure_reason=stats.failure_reason,
                     step_seconds=elapsed,
-                    contact_force_n=force,
-                    slide_m=float(scene.state.joint_q.numpy()[0]),
+                    **record,
                 )
                 if label == "HARD_FAILURE":
                     error = failure or f"{stats.status}: {stats.failure_reason}"
@@ -236,9 +190,10 @@ def execute(args):
                 if label == "STOPPED_ACCEPTED":
                     stopped.append({"step": step, "reason": stats.failure_reason})
                 if step in stored:
-                    frames.append(frame(scene, step))
-                if scene.target == "plane" and step % period == 0:
-                    samples.append(contact_samples(scene))
+                    frames.append(scene.frame(step))
+                sampled = scene.samples(step, stored)
+                if sampled is not None:
+                    samples.append(sampled)
     except Exception as exception:
         error = error or f"{type(exception).__name__}: {exception}"
     if frames:

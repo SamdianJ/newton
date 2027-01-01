@@ -46,7 +46,7 @@ wp.set_module_options(
     {"enable_backward": False} | {k: wp.get_module(tet_precision.__name__).options[k] for k in ARITHMETIC_OPTIONS}
 )
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 9
 
 ROW_UNITS = tuple({Unit.FORCE: "N", Unit.TORQUE: "N m"}[unit] for unit in sorted(Unit))
 
@@ -306,6 +306,57 @@ _FIELDS = {
         "solver._published_target_x",
         "role == published and a fixed cloth vertex is present",
     ),
+    "attachment_particles": (
+        "static",
+        "1",
+        "particle",
+        "particle ids of the tet vertices bonded to links (tet_attachment), which have no rows of their own",
+        "solver._attachment.bonds.particles",
+        "tet_attachment enabled",
+    ),
+    "attachment_group": (
+        "static",
+        "1",
+        "particle",
+        "bonded body of each entry of attachment_particles: its row of attachment_tet, attachment_body and "
+        "attachment_wrench",
+        "solver._attachment.bonds.groups",
+        "tet_attachment enabled",
+    ),
+    "attachment_tet": (
+        "static",
+        "1",
+        "none",
+        "tet number of each bonded body",
+        "solver._attachment.bonds.tets",
+        "tet_attachment enabled",
+    ),
+    "attachment_body": (
+        "static",
+        "1",
+        "none",
+        "Newton body index of the link that carries each bonded body; no contact samples exist against the shapes of "
+        "this link and of links that cannot move against it",
+        "solver._attachment.bonds.bodies",
+        "tet_attachment enabled",
+    ),
+    "attachment_faces_without_contact": (
+        "static",
+        "1",
+        "none",
+        "Model triangles whose three vertices are bonded; they have no contact samples",
+        "solver._contact.bonded_faces.dropped",
+        "tet_attachment enabled",
+    ),
+    "attachment_wrench": (
+        "state",
+        "N|N m",
+        "world",
+        "published wrench of each bonded body on its link, [force 3, moment 3 about the link's center of mass]: "
+        "elastic, inertial, gravity, contact and applied forces on the bonded vertices",
+        "state._monolithic_coupled.attachment_wrench",
+        "force_valid and tet_attachment enabled",
+    ),
     "contact_identity": (
         "last_evaluation",
         "1",
@@ -460,6 +511,7 @@ _HISTORY_NAMES = (
     "contact_body_force",
     "contact_joint_force",
     "contact_cable_torque",
+    "attachment_wrench",
     "force_generation",
     "force_valid",
 )
@@ -639,11 +691,11 @@ def capture(solver, state, fields=None):
             continue
         array = getattr(history, name, None)
         if array is None:
-            absent[name] = (
-                "tet contact not enabled"
-                if name.startswith("tet_contact_")
-                else "not in this solver's state schema (no cables)"
-            )
+            absent[name] = {
+                "tet_contact_particle_force": "tet contact not enabled",
+                "tet_contact_summary": "tet contact not enabled",
+                "attachment_wrench": "tet_attachment not enabled",
+            }.get(name, "not in this solver's state schema (no cables)")
         elif name.startswith("rigid_") and not solver._rigid.count:
             absent[name] = "no FREE rigid actor"
         else:
@@ -747,6 +799,20 @@ def capture(solver, state, fields=None):
                 absent[name] = unevaluated
             else:
                 arrays[name] = read("solver._published_target_x", solver._published_target_x)[fixed]
+
+    bonds = None if solver._attachment is None else solver._attachment.bonds
+    for name, value in (
+        ("attachment_particles", lambda: bonds.particles),
+        ("attachment_group", lambda: bonds.groups),
+        ("attachment_tet", lambda: bonds.tets),
+        ("attachment_body", lambda: bonds.bodies),
+        ("attachment_faces_without_contact", lambda: np.flatnonzero(solver._contact.bonded_faces.dropped)),
+    ):
+        if want(name):
+            if bonds is None:
+                absent[name] = "tet_attachment not enabled"
+            else:
+                arrays[name] = np.array(value(), dtype=np.int32)
 
     contact_names = (
         "contact_identity",

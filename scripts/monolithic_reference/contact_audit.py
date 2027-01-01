@@ -56,6 +56,10 @@ def _legacy_sampling(contact):
     )
     values = {name: getattr(contact, name).numpy() for name in names}
     legacy_count = 3 * len(values["triangles"]) * len(values["shapes"])
+    if contact.legacy_keep is not None:
+        # Bonded tets leave samples out of the full product (tet_attachment).
+        values["keep"] = contact.legacy_keep
+        legacy_count = int(np.count_nonzero(contact.legacy_keep))
     actor_count = contact.actor_samples.count if contact.actor_samples is not None else 0
     if contact.legacy_count != legacy_count or contact.count != legacy_count + actor_count:
         raise ValueError("Complete contact enumeration count differs from its sampling metadata")
@@ -459,7 +463,10 @@ def _check_contact_sparse(actual, full):
 
 
 def _single_coefficient(run):
-    """The full oracle evaluates one friction coefficient and one stiffness; a table of either is outside its law."""
+    """The full oracle evaluates one friction coefficient and one stiffness, and gives every free tet vertex rows of
+    its own; tables and bonded vertices are outside its law."""
+    if getattr(run, "_attachment", None) is not None:
+        raise ValueError("The contact audit oracle knows no bonded vertices; tet_attachment is not supported")
     friction = getattr(run, "_friction", None)
     if friction is not None and friction.enabled:
         raise ValueError("The contact audit oracle uses one friction coefficient; contact_friction is not supported")

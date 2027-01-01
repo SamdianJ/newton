@@ -141,21 +141,6 @@ def resolve_attachments(model, actors, bonded):
     return BondedVertices(*(np.asarray(values, dtype=np.int32) for values in (particles, tets, bodies, starts)))
 
 
-def refuse_contact(model, actors, bonds):
-    """Raise when a shape collides with particles: contact forces on a bonded tet do not reach its link yet."""
-    from ...geometry import ShapeFlags  # noqa: PLC0415
-
-    faces = np.isin(np.asarray(actors.face_tet, dtype=np.int64), bonds.tets)
-    shapes = np.flatnonzero(model.shape_flags.numpy() & int(ShapeFlags.COLLIDE_PARTICLES))
-    if faces.any() and shapes.size:
-        named = ", ".join(_named(model.shape_label, int(s)) for s in shapes[:5])
-        raise ValueError(
-            f"tet_attachment does not support contact yet: {shapes.size} shape(s) collide with the surface of bonded "
-            f"tet(s) {bonds.tets.tolist()} (shape {named}{', ...' if shapes.size > 5 else ''}); clear "
-            "ShapeFlags.COLLIDE_PARTICLES on them"
-        )
-
-
 @wp.func
 def _vec(values: wp.array2d[Any], row: int, first: int):
     """Three consecutive metrics of one reduced row."""
@@ -832,11 +817,21 @@ class BondedVolume:
 
 
 @wp.kernel
-def _publish_wrench(wrenches: wp.array2d[Any], out: wp.array[Any]):
+def _contact_wrench_terms(particles: wp.array[int], levers: wp.array[Any], force: wp.array[Any], out: wp.array2d[Any]):
+    a = wp.tid()
+    f = force[particles[a]]
+    m = wp.cross(levers[a], f)
+    for i in range(3):
+        out[i, a] = f[i]
+        out[i + 3, a] = m[i]
+
+
+@wp.kernel
+def _publish_wrench(wrenches: wp.array2d[Any], contact: wp.array2d[Any], out: wp.array[Any]):
     g = wp.tid()
     value = type(out[0])(wrenches.dtype(0.0))
     for i in range(6):
-        value[i] = -wrenches[g, i]
+        value[i] = contact[g, i] - wrenches[g, i]
     out[g] = value
 
 
@@ -917,6 +912,14 @@ class TetAttachment:
             count,
             [np.arange(a, b) for a, b in zip(bonds.starts[:-1], bonds.starts[1:], strict=True)],
             WRENCH_METRICS,
+            dtype=dtype,
+            device=device,
+        )
+        self.contact_terms = wp.zeros((6, count), dtype=dtype, device=device)
+        self.contact_wrenches = SegmentedReduction(
+            count,
+            [np.arange(a, b) for a, b in zip(bonds.starts[:-1], bonds.starts[1:], strict=True)],
+            6,
             dtype=dtype,
             device=device,
         )
@@ -1206,9 +1209,14 @@ class TetAttachment:
             device=device,
         )
 
-    def publish_wrench(self, out):
-        """Write the wrench each bonded tet applies to its link, from the last evaluation."""
-        wp.launch(_publish_wrench, out.size, [self.wrenches.result, out], device=self.device)
+    def publish_wrench(self, contact_force, out):
+        """Write the wrench each bonded tet applies to its link: the last evaluation and the ``contact_force`` on
+        the bonded vertices."""
+        inputs = [self.particles, self.levers, contact_force, self.contact_terms]
+        wp.launch(_contact_wrench_terms, self.particles.size, inputs, device=self.device)
+        self.contact_wrenches.reduce(self.contact_terms)
+        inputs = [self.wrenches.result, self.contact_wrenches.result, out]
+        wp.launch(_publish_wrench, out.size, inputs, device=self.device)
 
     # Initial states (host) -----------------------------------------------------------------------------------------
 
@@ -1297,7 +1305,8 @@ def _declare_overloads():
         wp.overload(_scatter_coupling, {"force": matrices, "moment": matrices, "values": scalars} | jacobians)
         wp.overload(_scatter_joint_stiffness, {"stiffness": scalars2d, "values": scalars} | jacobians)
         wp.overload(_scatter_curvature, {"wrenches": scalars2d, "curvature": scalars, "values": scalars} | jacobians)
-        wp.overload(_publish_wrench, {"wrenches": scalars2d, "out": wp.array[spatial]})
+        wp.overload(_contact_wrench_terms, {"levers": vectors, "force": vectors, "out": scalars2d})
+        wp.overload(_publish_wrench, {"wrenches": scalars2d, "contact": scalars2d, "out": wp.array[spatial]})
 
 
 _declare_overloads()

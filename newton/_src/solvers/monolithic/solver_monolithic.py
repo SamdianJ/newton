@@ -72,7 +72,8 @@ from .tet_assembly import (
     build_tet_triplet_pattern,
     create_tet_assembly_workspace,
 )
-from .tet_attachment import TetAttachment, parse_attachments, refuse_contact, resolve_attachments
+from .tet_attachment import TetAttachment, parse_attachments, resolve_attachments
+from .tet_attachment_contact import BondedFaces
 from .tet_contact import TARGET_VERTICES as TET_TARGET_VERTICES
 from .tet_contact import _TetContact
 from .tet_precision import TetObjective
@@ -235,9 +236,12 @@ class SolverMonolithic(SolverBase):
     "particles": indices}``; the vertices keep their mass and follow the link rigidly from their place at the Model's
     joint coordinates, and the tet's forces on them act on the joints. One tet can be bonded to one link; a link can
     carry several. The mass and inertia of the link in the Model must not include the tet. Bonded tets need
-    ``material_model="smith_log_stabilized"`` and exclude ``tet_contact``, ``cloth_inputs`` and ``cable_inputs``;
-    they cannot collide with shapes yet. A state whose joint coordinates or rates differ from the Model's needs
-    ``place_attached_tets`` first. ``get_attachment_wrenches`` returns the published wrench on each link, and
+    ``material_model="smith_log_stabilized"`` and exclude ``tet_contact``, ``cloth_inputs`` and ``cable_inputs``.
+    Shapes touch their surface as for other tets, and the contact forces on bonded vertices act on the joints. Two
+    kinds of samples are left out: those against the shapes of the tet's own link and of links welded to it, and
+    those of faces with three bonded vertices; the solver warns about such faces that no shape of the link covers.
+    A state whose joint coordinates or rates differ from the Model's needs ``place_attached_tets`` first.
+    ``get_attachment_wrenches`` returns the published wrench on each link, and
     ``Stats.variational["tet_attachment_deviation"]`` the largest distance [m] between where the step moved a bonded
     vertex and where the published joint coordinates put it (rounding only).
 
@@ -511,8 +515,6 @@ class SolverMonolithic(SolverBase):
             model, materials=self._materials, floating_drive_joints=floating_drive_joints, bonded=tuple(bonded)
         )
         bonds = resolve_attachments(model, self._actors, bonded) if bonded else None
-        if bonds is not None:
-            refuse_contact(model, self._actors, bonds)
         layout = MonolithicLinearLayout.from_actors(self._actors)
         self._layout = layout
         self._articulation_actors = tuple(actor for actor in self._actors.actors if actor.kind == "articulation")
@@ -696,7 +698,7 @@ class SolverMonolithic(SolverBase):
             offset += len(block.triplet_rows)
             global_rows.append(block.triplet_rows)
             global_columns.append(block.triplet_columns)
-        self._attachment = None
+        self._attachment = bonded_faces = None
         if bonds is not None:
             # The offsets come from an FP64 pose of the Model's joint coordinates in every precision.
             rest = _TreeKinematics(model, actors=self._articulation_actors, dtype=wp.float64, mimic=self._mimic)
@@ -716,6 +718,9 @@ class SolverMonolithic(SolverBase):
             self._attachment.triplet_offset = sum(map(len, global_rows))
             global_rows.append(self._attachment.triplet_rows)
             global_columns.append(self._attachment.triplet_columns)
+            bonded_faces = BondedFaces(
+                model, self._actors, self._articulation_actors, self._attachment, rest, radius=tet_radius
+            )
         if self._mimic is not None:
             self._mimic.padding = sum(map(len, global_rows))
             global_rows.append(self._mimic.rows_host)
@@ -765,7 +770,7 @@ class SolverMonolithic(SolverBase):
             _self_box_spacing=self._self_collision.box_spacing,
             _friction=friction,
             _stiffness=stiffness,
-            _bonded=tuple(bonded),
+            _bonded_faces=bonded_faces,
             **({} if contact_candidate_capacity is None else {"candidate_capacity": contact_candidate_capacity}),
         )
         if not isinstance(self._contact, _PooledContactObjective):
@@ -1474,7 +1479,7 @@ class SolverMonolithic(SolverBase):
         """Return the published world force [N] and moment [N m] of each bonded tet on its link, about the link's
         center of mass, with the tet numbers and Model bodies.
 
-        The wrench holds the tet's elastic, inertial, gravity and applied forces on the bonded vertices."""
+        The wrench holds the tet's elastic, inertial, gravity, contact and applied forces on the bonded vertices."""
         history = self._states.validate(state)
         bonds = None if self._attachment is None else self._attachment.bonds
         wrench = np.empty((0, 6), dtype=self._numpy_dtype) if bonds is None else history.attachment_wrench.numpy()
@@ -2371,7 +2376,7 @@ class SolverMonolithic(SolverBase):
             self._mimic.publish(history.mimic_force)
             arrays.append(history.mimic_force)
         if self._attachment is not None:
-            self._attachment.publish_wrench(history.attachment_wrench)
+            self._attachment.publish_wrench(history.contact_particle_force, history.attachment_wrench)
             arrays.append(history.attachment_wrench)
 
             def deviation(value):

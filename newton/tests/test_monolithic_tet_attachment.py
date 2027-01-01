@@ -144,10 +144,12 @@ def bonded_scene(
     com=(0.003, -0.002, 0.004),
     link_mass=0.02,
     drive=None,
+    add=None,
 ):
     """A tree with a block of tets below its last link, bonded by its top layer.
 
-    ``stretch`` is the uniform deformation gradient the Model positions already have (tension above 1).
+    ``add(builder, body, poses)`` adds to the scene; ``body`` is the bonded link, ``poses`` are the FP64 poses of
+    all links. ``stretch`` is the uniform deformation gradient the Model positions already have (tension above 1).
     Returns (model, attachments, density array)."""
     builder = newton.ModelBuilder()
     builder.default_joint_cfg.limit_ke = builder.default_joint_cfg.limit_kd = 0.0
@@ -157,7 +159,8 @@ def bonded_scene(
         builder.joint_target_mode = [int(newton.JointTargetMode.POSITION_VELOCITY)] * dofs
         builder.joint_target_ke, builder.joint_target_kd = [drive[0]] * dofs, [drive[1]] * dofs
     q = np.asarray(builder.joint_q, dtype=np.float64) if joint_q is None else np.asarray(joint_q, dtype=np.float64)
-    pose = finalize_pose(builder, q)[body]
+    poses = finalize_pose(builder, q)
+    pose = poses[body]
     turn = quat_matrix(pose[3:])
     builder.joint_q = q.tolist()
     if joint_qd is not None:
@@ -181,6 +184,7 @@ def bonded_scene(
             k_mu=mu,
             k_lambda=lam,
             k_damp=0.0,
+            particle_radius=0.0,
         )
         x = np.asarray(builder.particle_q[first:], dtype=np.float64)
         height = (x - pose[:3]) @ turn[:, 2]
@@ -194,6 +198,8 @@ def bonded_scene(
             for p in builder.tet_indices[e]:
                 builder.particle_mass[p] += DENSITY * abs(np.linalg.det(corners[1:] - corners[0])) / 24
             builder.tet_poses[e] = (stretch * np.asarray(builder.tet_poses[e])).tolist()
+    if add is not None:
+        add(builder, body, poses)
     model = builder.finalize(device=device)
     model.set_gravity(gravity)
     density = wp.full(model.tet_count, DENSITY * stretch**3, dtype=float, device=device)
@@ -919,12 +925,16 @@ def copy_steps(source, target, state, other):
     """Give the FP64 solver's ``other`` the FP32 solver's coordinates, rates and increments, bonded vertices apart."""
     history = (getattr(state, source._states.namespace), getattr(other, target._states.namespace))
     for (a, b), names in (
-        ((state, other), ("joint_q", "joint_qd", "particle_q", "particle_qd")),
+        ((state, other), ("joint_q", "joint_qd", "body_q", "body_qd", "particle_q", "particle_qd")),
         (history, [name for name, (_, kind) in source._states.schema.items() if kind not in (int, wp.int32, wp.int64)]),
     ):
         for name in names:
             if getattr(a, name).size:
                 getattr(b, name).assign(getattr(a, name).numpy().astype(np.float64))
+    for name in ("rigid_rotation", "rigid_bound_rotation"):
+        if name in source._states.schema:
+            turn = getattr(history[1], name)
+            turn.assign(turn.numpy() / np.linalg.norm(turn.numpy(), axis=1, keepdims=True))
     for a, b in zip(source._steps[id(state)], target._steps[id(other)], strict=True):
         b.assign(a.numpy().astype(np.float64))
 
@@ -1099,21 +1109,6 @@ def test_invalid_attachments_are_refused(test, device):
 
     scene, link, _ = variant(pin)
     refused("particle 2 is a fixed vertex", [{"body": link, "particles": [2]}], scene)
-
-    def collide(builder, link):
-        builder.add_shape_sphere(link, radius=0.01, label="pad")
-
-    scene, link, _ = variant(collide)
-    refused(
-        r"does not support contact yet: 1 shape.*'pad'.*COLLIDE_PARTICLES",
-        [{"body": link, "particles": [0]}],
-        scene,
-        mass_mode="lumped",
-    )
-    # Shapes that do not collide with particles are allowed.
-    flags = scene[0].shape_flags.numpy()
-    scene[0].shape_flags.assign(flags & ~int(newton.ShapeFlags.COLLIDE_PARTICLES))
-    make_solver(scene[0], [{"body": link, "particles": [0]}], scene[1], mass_mode="lumped")
 
 
 def test_interface_without_attachments(test, device):

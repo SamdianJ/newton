@@ -119,9 +119,9 @@ class ContactStiffness:
         pairs, inverse = self._scene.sample_pairs(sources, targets, faces, cable_edges)
         return np.array([self.pair(a, b) for a, b in pairs])[inverse] if pairs else np.empty(0)
 
-    def legacy(self, triangles, shapes):
+    def legacy(self, triangles, shapes, keep=None):
         """Stiffness of each legacy tet sample (:meth:`ContactFriction.legacy_values`)."""
-        return self._scene.legacy_values(triangles, shapes, self.pair)
+        return self._scene.legacy_values(triangles, shapes, self.pair, keep)
 
     def check_used(self):
         """Every entry must reach a contact sample of the scene."""

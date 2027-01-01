@@ -926,7 +926,7 @@ class TestMonolithicTactileLayerTools(unittest.TestCase):
         table = json.loads((COMMITTED / f"{NAMES['reference']}.json").read_text())
         gates = json.loads((COMMITTED / f"{NAMES['gates']}.json").read_text())
         self.assertLessEqual(set(gates), C.GATE_FIELDS)
-        for scene in C.SCENES:
+        for scene in C.PRESSES:
             recipe = json.loads((COMMITTED / f"tactile_layer_{scene.lower()}_frozen_v1.json").read_text())
             self.assertEqual(recipe["scene"], scene)
             self.assertTrue(gates["controls"][scene])

@@ -1850,6 +1850,7 @@ class TestBitwiseTrace(unittest.TestCase):
                 "pr-tactile-press-short",
                 "pr-tactile-stiffness-short",
                 "pr-tactile-punch-short",
+                "pr-tactile-finger-short",
                 "cloth-stack-small",
                 "cloth-stack-sphere",
                 "cloth-stack-table",

@@ -659,8 +659,8 @@ class _ContactBatch:
                 local.append(j)
                 orders.append(order)
             offsets.append(len(columns))
-        if orders and max(orders) >= 2**30:
-            # The pool stores 2 * order + end in int32.
+        if orders and max(orders) >= 2**30 - 1:
+            # The pool stores 2 * order + end in int32, the bonded columns of a tet face 2 * (order + 1).
             raise ValueError("Contact support rows exceed the turning-frame order range")
         for name, values, scalar in (
             ("kinds", kinds, int),
@@ -687,6 +687,10 @@ class _ContactBatch:
             "mu": contact.legacy_mu if n else np.empty(0),
             "stiffness": contact.legacy_stiffness if n else np.empty(0),
         }
+        if contact.legacy_keep is not None:
+            for name in ("targets", "faces", "slots", "area", "gaps"):
+                legacy[name] = legacy[name][contact.legacy_keep]
+        self.bonded_faces = bonded = contact.bonded_faces
         a = contact.actor_samples
         self.all_samples, self.samples = samples_type(), samples_type()
         fields = {
@@ -727,6 +731,8 @@ class _ContactBatch:
                 k += int(actors.maps["theta_to_global"][edge[2]] >= 0)
             elif source < 0:
                 k += 3 * int(np.count_nonzero(particles[triangles[face]] >= 0))
+                if bonded is not None:
+                    k += len(body_support.get(int(bonded.links[face]), ()))
             else:
                 ends = [body_support.get(int(bodies[s]), ()) for s in (source, target)]
                 k += len(ends[0])
@@ -857,6 +863,8 @@ class _ContactBatch:
         # must not replay a graph containing its retired pointer.
         if self.material_surface is not None:
             arrays.extend(self.material_surface.buffers())
+        if self.bonded_faces is not None:
+            arrays.extend(self.bonded_faces.buffers())
         metadata = tuple(getattr(self.contact, name) for name in self.METADATA_ARRAYS)
         if hasattr(self, "reference_rows"):
             arrays.extend(self.reference_rows.buffers())
@@ -1292,6 +1300,8 @@ class _ContactBatch:
             device=self.device,
         )
 
+        if self.bonded_faces is not None:
+            self.bonded_faces.append_columns(self, state, mode == 2)
         if self.material_surface is not None:
             self.material_surface.project(state)
 

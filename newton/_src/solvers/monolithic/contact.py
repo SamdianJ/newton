@@ -607,8 +607,9 @@ class ContactObjective:
         box_sample_spacing=None,
         _friction=None,
         _stiffness=None,
-        _bonded=(),
+        _bonded_faces=None,
     ):
+        self.bonded_faces = bonded = _bonded_faces
         self._materials = _materials
         if dtype not in (wp.float64, wp.float32):
             raise ValueError("Contact requires float64 or float32")
@@ -665,7 +666,8 @@ class ContactObjective:
         if not np.array_equal(np.sort(dynamic), np.arange(len(dynamic))):
             raise ValueError("Particle map must be compact and bijective")
         free = model.particle_inv_mass.numpy() > 0
-        free[list(_bonded)] = False
+        if bonded is not None:
+            free[bonded.particles] = False
         if not np.array_equal(mapping >= 0, free):
             raise ValueError("Particle map must preserve fixed nodes")
         names = (
@@ -700,6 +702,7 @@ class ContactObjective:
                 _self_pairs=_self_pairs,
                 _self_box_spacing=_self_box_spacing,
                 box_sample_spacing=box_sample_spacing,
+                _bonded_faces=bonded,
             )
         )
         shapes = np.flatnonzero(v["shape_flags"] & int(ShapeFlags.COLLIDE_PARTICLES)).astype(np.int32)
@@ -754,7 +757,9 @@ class ContactObjective:
             raise ValueError("Surface faces must have a positive finite area in Model.particle_q")
         if np.any(v["shape_body"][shapes] < -1) or np.any(v["shape_body"][shapes] >= model.body_count):
             raise ValueError("Invalid shape body")
-        count = len(triangles) * 3 * len(shapes)
+        # Samples of the full product that exist; None keeps them all.
+        self.legacy_keep = keep = None if bonded is None else bonded.keep(shapes)
+        count = len(triangles) * 3 * len(shapes) if keep is None else int(np.count_nonzero(keep))
         if 3 * count >= 2**31:
             raise ValueError("Contact query capacity exceeds int32")
         self.layout = layout or MonolithicLinearLayout(q_dof_count, len(dynamic))
@@ -790,16 +795,19 @@ class ContactObjective:
         if type(base_triplet_count) is not int or not 0 <= base_triplet_count < 2**31:
             raise ValueError("Invalid base triplet capacity")
         support_count, triplet_count = 0, 0
-        for face in triangles:
+        for number, face in enumerate(triangles):
             soft_count = 3 * int(np.count_nonzero(mapping[face] >= 0))
+            link = -1 if bonded is None else int(bonded.links[number])
             for shape in shapes:
+                if bonded is not None and not bonded.allows(number, shape):
+                    continue
                 body = int(v["shape_body"][shape])
                 q_count = (
                     len(ancestors[body])
                     if articulation_actor is not None and body >= 0
                     else (q_dof_count if body >= 0 else 0)
                 )
-                k = q_count + soft_count
+                k = q_count + soft_count + (len(ancestors[link]) if link >= 0 else 0)
                 # Three quadrature samples, each with three stable factors and, on a dynamic target, the turning-frame
                 # block.
                 support_count += 9 * k
@@ -853,7 +861,9 @@ class ContactObjective:
             self.sample_mu = np.full(0 if samples is None else samples.count, friction_coefficient, dtype=np.float64)
         else:
             self.legacy_mu = (
-                _friction.legacy_mu(np.arange(len(triangles)), shapes) if legacy else np.empty(0, dtype=np.float64)
+                _friction.legacy_mu(np.arange(len(triangles)), shapes, keep)
+                if legacy
+                else np.empty(0, dtype=np.float64)
             )
             self.sample_mu = (
                 np.empty(0)
@@ -880,7 +890,7 @@ class ContactObjective:
             self.sample_stiffness = np.full(len(self.sample_mu), normal_stiffness, dtype=np.float64)
         else:
             self.legacy_stiffness = (
-                _stiffness.legacy(np.arange(len(triangles)), shapes) if legacy else np.empty(0, dtype=np.float64)
+                _stiffness.legacy(np.arange(len(triangles)), shapes, keep) if legacy else np.empty(0, dtype=np.float64)
             )
             self.sample_stiffness = (
                 np.empty(0)
