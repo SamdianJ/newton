@@ -947,6 +947,7 @@ class TetProducer(_Producer):
             scatter=scatter,
             frozen_gravity=solver._frozen_gravity,
             moving_particles=solver._tet.collect,
+            project=solver._problem.projects_tets,
         )
         if self.attachment is not None:
             self.attachment.assemble(solver, assembly.global_scalar_triplets.values)

@@ -89,8 +89,10 @@ def evaluate(obj, positions, initial, *, dt=DT, displacement=None):
     return tuple(a.numpy().astype(np.float64) for a in (obj.parts, obj.residual, obj.absolute))
 
 
-def tangent(obj, positions, initial, *, dt=DT):
-    """Assemble at ``positions``; returns (dense assembled part, volume operator, assembly residual, workspace)."""
+def tangent(obj, positions, initial, *, dt=DT, project=True):
+    """Assemble at ``positions``; returns (dense assembled part, volume operator, assembly residual, workspace).
+
+    Without ``project`` the element blocks are the derivatives of the element forces."""
     model, device = obj.model, obj.model.device
     scalar, matrix = (wp.float64, wp.mat33d) if obj.dtype == wp.float64 else (wp.float32, wp.mat33)
     pattern = build_tet_triplet_pattern(model.tet_indices.numpy(), obj.mapping.numpy(), x_dof_start=0)
@@ -102,6 +104,7 @@ def tangent(obj, positions, initial, *, dt=DT):
         physics=obj.physics,
         dtype=scalar,
         volume_operator=operator,
+        keep_blocks=not project,
     )
     scatter = TetScatterBuffers(
         wp.empty(len(pattern.ax_rows), dtype=matrix, device=device),
@@ -122,6 +125,7 @@ def tangent(obj, positions, initial, *, dt=DT):
         min_det_f_guard=0.2,
         workspace=workspace,
         scatter=scatter,
+        project=project,
     )
     dense, owner = np.zeros((3 * obj.ids.size,) * 2), np.zeros((3 * obj.ids.size,) * 2)
     np.add.at(dense, (pattern.global_rows, pattern.global_columns), scatter.global_values.numpy())
@@ -410,16 +414,17 @@ def test_locking(test, device):
     test.assertLess(abs(found[True, 4] / best - 1), 0.5 * abs(found[False, 4] / best - 1), found)
 
 
-def beam(device, precision, *, graph=False, average=True, **options):
+def beam(device, precision, *, graph=False, average=True, rounds=50, cells=(4, 2, 2), dt=0.1, **options):
     mu, lam = lame(1e6, POISSON)
     return twisting_beam(
-        (4, 2, 2),
-        dt=0.1,
+        cells,
+        dt=dt,
         mu=mu,
         lam=lam,
         precision=precision,
         device=device,
         use_cuda_graph=graph,
+        newton_max_iterations=rounds,
         solver_options={"tet_volume_average": average, **options},
     )
 

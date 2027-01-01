@@ -339,6 +339,15 @@ class SolverMonolithic(SolverBase):
     above; it therefore requires ``contact_search_tangent="signed"``. Shell forces and
     energies do not depend on it.
 
+    ``tet_search_tangent`` is the same choice for Smith tets. The default ``"projected"``
+    keeps the positive part of every element's Hessian. Strongly squeezed elements lose
+    much of theirs, more so with ``tet_volume_average``, and Newton then converges
+    slowly. ``"exact"`` is the derivative of the element forces. A round that meets
+    negative curvature tries one regularization and then the projected tangents, without
+    climbing the larger regularizations first. A published iterate that has to be
+    assembled once more for its check, such as one at the limit of Newton iterations,
+    uses the projected form.
+
     Experimental ``alignment_policy="frozen"`` retains each sample's physical
     step-start orientation weight through Newton and candidate refreshes.
     ``alignment_smoothing`` is its dimensionless C2 transition width (zero is
@@ -424,6 +433,7 @@ class SolverMonolithic(SolverBase):
         joint_initial_guess="velocity",
         contact_search_tangent="signed",
         cloth_search_tangent="projected",
+        tet_search_tangent="projected",
         floating_drive_joints=(),
         contact_factor_capacity=None,
         contact_candidate_capacity=None,
@@ -468,6 +478,7 @@ class SolverMonolithic(SolverBase):
             joint_initial_guess=joint_initial_guess,
             contact_search_tangent=contact_search_tangent,
             cloth_search_tangent=cloth_search_tangent,
+            tet_search_tangent=tet_search_tangent,
             contact_factor_capacity=contact_factor_capacity,
             contact_candidate_capacity=contact_candidate_capacity,
             publish_policy=publish_policy,
@@ -548,6 +559,8 @@ class SolverMonolithic(SolverBase):
             raise ValueError("tet_rest_density requires a tet with consistent mass")
         if tet_actor is None and tet_volume_average:
             raise ValueError("tet_volume_average requires a tet")
+        if tet_actor is None and tet_search_tangent != "projected":
+            raise ValueError("tet_search_tangent requires a tet")
         tet_radius = 0.0
         if tet_actor is not None:
             radii = model.particle_radius.numpy()[list(tet_actor.particle_indices)]
@@ -681,7 +694,7 @@ class SolverMonolithic(SolverBase):
                 physics=self._tet.physics,
                 dtype=self._dtype,
                 volume_operator=volume_operator,
-                keep_blocks=bonds is not None,
+                keep_blocks=bonds is not None or self._options.tet_search_tangent == "exact",
             )
         self._rigid_triplet_offset = sum(len(rows) for rows in global_rows)
         global_rows.append(np.repeat(self._rigid.rows_numpy, 6, axis=1).ravel())

@@ -162,6 +162,27 @@ def test_search_falls_back_to_the_projected_shells(test, device):
             test.assertFalse(schema["scalars"]["projected_search_failed"])
 
 
+def test_shells_climb_every_regularization(test, device):
+    """A round that meets negative curvature goes back to the projected shells after all regularizations."""
+    for precision in ("fp64", "fp32"):
+        with test.subTest(precision=precision):
+            solver, state, dt = strip(device, precision, dt=0.05)
+            solver.step(state, state, solver.create_control(), dt=dt)
+            record = solver.last_stats.variational
+            climbed = [("signed", value) for value in solver._config.regularization_values] + [("projected", 0.0)]
+            test.assertIn(
+                climbed,
+                [
+                    [
+                        (attempt["tangent"], attempt["regularization"])
+                        for attempt in record["linear_direction_attempts"]
+                        if attempt["iteration"] == index
+                    ]
+                    for index in record["projected_search"]
+                ],
+            )
+
+
 def test_shell_form_follows_the_assembly(test, device):
     """A projected search forms the shells again; the next assembly of the same iterate returns to the exact form."""
     for precision in ("fp64", "fp32"):
@@ -271,6 +292,7 @@ for device in get_test_devices():
         test_exact_tangent_is_the_derivative_of_the_residual,
         test_projection_removes_negative_curvature,
         test_search_falls_back_to_the_projected_shells,
+        test_shells_climb_every_regularization,
         test_shell_form_follows_the_assembly,
         test_failed_projection_rolls_back,
     ):

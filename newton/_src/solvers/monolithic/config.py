@@ -67,6 +67,7 @@ class MonolithicConfig:
     tet_volume_average: bool = False
     """Average the volume change of tetrahedra over their vertices (``tet_volume``)."""
     cloth_search_tangent: str = "projected"
+    tet_search_tangent: str = "projected"
     preconditioner: Any = DEFAULT_METHOD
     """Particle block preconditioner, a ``PreconditionerOption`` after validation (``preconditioner_api``)."""
 
@@ -79,6 +80,13 @@ class MonolithicConfig:
         if self.cloth_search_tangent == "exact" and self.contact_search_tangent != "signed":
             # A projected search projects the contact and the shells together, so no round would use the exact form.
             raise ValueError('cloth_search_tangent="exact" requires contact_search_tangent="signed"')
+        if self.tet_search_tangent not in ("projected", "exact"):
+            raise ValueError("Unknown tet search tangent")
+        if self.tet_search_tangent == "exact":
+            if self.contact_search_tangent != "signed":
+                raise ValueError('tet_search_tangent="exact" requires contact_search_tangent="signed"')
+            if MaterialModel(self.material_model) != MaterialModel.SMITH_LOG_STABILIZED:
+                raise ValueError('tet_search_tangent="exact" requires material_model="smith_log_stabilized"')
         if self.joint_initial_guess not in ("velocity", "implicit_drive", "contact_balanced_drive"):
             raise ValueError("Invalid articulation Newton initial guess")
         if self.tet_initial_guess not in ("velocity", "feasible_velocity", "previous_position"):
@@ -176,6 +184,8 @@ class MonolithicConfig:
             fields["contact_search_tangent"] = _text(self.contact_search_tangent)
         if self.cloth_search_tangent != "projected":
             fields["cloth_search_tangent"] = _text(self.cloth_search_tangent)
+        if self.tet_search_tangent != "projected":
+            fields["tet_search_tangent"] = _text(self.tet_search_tangent)
         if self.joint_initial_guess != "velocity":
             fields["joint_initial_guess"] = _text(self.joint_initial_guess)
         if self.tet_volume_average:

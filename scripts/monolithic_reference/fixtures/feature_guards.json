@@ -5426,6 +5426,7 @@
      "TestClothTangent.test_projection_removes_negative_curvature_cpu",
      "TestClothTangent.test_search_falls_back_to_the_projected_shells_cpu",
      "TestClothTangent.test_shell_form_follows_the_assembly_cpu",
+     "TestClothTangent.test_shells_climb_every_regularization_cpu",
      "TestClothTangent.test_every_assembly_has_the_shells_of_its_iterate_fp64_cpu",
      "TestClothTangent.test_every_assembly_has_the_shells_of_its_iterate_fp32_cpu",
      "TestClothTangent.test_failed_projection_rolls_back_cpu"
@@ -5435,6 +5436,7 @@
      "TestClothTangent.test_projection_removes_negative_curvature_cuda_0",
      "TestClothTangent.test_search_falls_back_to_the_projected_shells_cuda_0",
      "TestClothTangent.test_shell_form_follows_the_assembly_cuda_0",
+     "TestClothTangent.test_shells_climb_every_regularization_cuda_0",
      "TestClothTangent.test_every_assembly_has_the_shells_of_its_iterate_fp64_cuda_0",
      "TestClothTangent.test_every_assembly_has_the_shells_of_its_iterate_fp32_cuda_0",
      "TestClothTangent.test_failed_projection_rolls_back_cuda_0"
@@ -6607,6 +6609,49 @@
     ],
     "assets": [],
     "expected_s": 870
+   }
+  },
+  {
+   "id": "tet-exact-tangent",
+   "stage": "P14",
+   "unit": {
+    "cpu": [
+     "TestMonolithicTetAttachment.test_exact_tangent_of_a_compressed_gel_cpu",
+     "TestMonolithicTetTangent.test_buckling_falls_back_cpu",
+     "TestMonolithicTetTangent.test_is_the_derivative_of_the_residual_cpu",
+     "TestMonolithicTetTangent.test_matches_the_oracle_cpu",
+     "TestMonolithicTetTangent.test_only_rounds_use_exact_elements_cpu",
+     "TestMonolithicTetTangent.test_rejected_direction_climbs_on_cpu",
+     "TestMonolithicTetTangent.test_option",
+     "TestMonolithicTetTangent.test_solver_and_capture",
+     "TestMonolithicTetTangent.test_squeezed_beam_takes_fewer_rounds_fp32_averaged_cpu",
+     "TestMonolithicTetTangent.test_squeezed_beam_takes_fewer_rounds_fp32_element_cpu",
+     "TestMonolithicTetTangent.test_squeezed_beam_takes_fewer_rounds_fp64_averaged_cpu",
+     "TestMonolithicTetTangent.test_squeezed_beam_takes_fewer_rounds_fp64_element_cpu"
+    ],
+    "cuda": [
+     "TestMonolithicTetTangent.test_buckling_falls_back_cuda_0",
+     "TestMonolithicTetTangent.test_is_the_derivative_of_the_residual_cuda_0",
+     "TestMonolithicTetTangent.test_matches_the_oracle_cuda_0",
+     "TestMonolithicTetTangent.test_only_rounds_use_exact_elements_cuda_0",
+     "TestMonolithicTetTangent.test_rejected_direction_climbs_on_cuda_0",
+     "TestMonolithicTetTangent.test_squeezed_beam_takes_fewer_rounds_fp32_averaged_cuda_0",
+     "TestMonolithicTetTangent.test_squeezed_beam_takes_fewer_rounds_fp32_element_cuda_0",
+     "TestMonolithicTetTangent.test_squeezed_beam_takes_fewer_rounds_fp64_averaged_cuda_0",
+     "TestMonolithicTetTangent.test_squeezed_beam_takes_fewer_rounds_fp64_element_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "an option that no scene selects, off by default; the unit tests check the tangent against an independent oracle and differences of the residual, the saved rounds, the return to projected elements and the graphs",
+     "approved": "Claude 决定，待用户复核 2027-01-01 (P14 PR6)"
+    },
+    "daily": {
+     "reason": "as for the pr tier: the frozen tactile scenes run the default form",
+     "approved": "Claude 决定，待用户复核 2027-01-01 (P14 PR6)"
+    }
    }
   }
  ]

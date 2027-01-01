@@ -295,9 +295,9 @@ def coordinates(kind):
     return q
 
 
-def tensioned(device, kind, mass_mode="consistent", seed=1, **options):
+def tensioned(device, kind, mass_mode="consistent", seed=1, stretch=1.05, **options):
     """A solver at a random iterate of a step in which a stretched bonded tet turns quickly with its link."""
-    model, attachments, density = bonded_scene(device, kind, stretch=1.05, joint_q=coordinates(kind))
+    model, attachments, density = bonded_scene(device, kind, stretch=stretch, joint_q=coordinates(kind))
     solver = make_solver(model, attachments, density, mass_mode=mass_mode, linear_max_iterations=20, **options)
     capture(solver, moving_state(solver, model, RATES[kind]))
     layout = solver._layout
@@ -327,12 +327,12 @@ def joint_parts(solver):
     return residual, tangent
 
 
-def check_finite_differences(test, device, kind, mass_mode, volume_average):
+def check_finite_differences(test, device, kind, mass_mode, volume_average, **scene):
     """The residual is the energy's gradient and the tangent the residual's symmetrized Jacobian.
 
     The links' own joint terms are taken off both sides: their tangent leaves out the turning of their mass's force."""
     step = 1e-7  # rad and m; the gel's stiffening makes a longer step's own error visible
-    _, solver = tensioned(device, kind, mass_mode, tet_volume_average=volume_average)
+    _, solver = tensioned(device, kind, mass_mode, tet_volume_average=volume_average, **scene)
     problem, count = solver._problem, solver._layout.scalar_dof_count
     joints = solver._layout.q_dof_count
     problem.evaluate_accepted(DT)
@@ -345,7 +345,7 @@ def check_finite_differences(test, device, kind, mass_mode, volume_average):
     test.assertTrue((magnitude.numpy()[:joints] >= np.abs(forces.numpy()[:joints])).all())
     if solver._mimic is None:
         test.assertTrue((solver._complete_a.numpy()[:joints] >= magnitude.numpy()[:joints]).all())
-    problem.linearize(0)
+    problem.linearize(0, search=True)
     outside = np.zeros((count, count))
     operator = solver._linear._material_operator
     if volume_average:
@@ -390,7 +390,7 @@ def check_finite_differences(test, device, kind, mass_mode, volume_average):
     # A projected search tangent drops the second-order term, which leaves a positive semidefinite matrix.
     test.assertTrue(problem.projection_changes_tangent())
     solver._assemble(0, project_contact=True)
-    test.assertFalse(problem.projection_changes_tangent())
+    test.assertEqual(problem.projection_changes_tangent(), solver._options.tet_search_tangent == "exact")
     projected = dense_tangent(solver) + (operator.dense() if volume_average else 0.0)
     projected[:joints, :joints] -= own_tangent
     projected = projected[np.ix_(rows, rows)] / scale
@@ -412,6 +412,18 @@ def test_averaged_volume_tangent_matches_finite_differences(test, device):
     for kind, mass_mode in (("mimic", "consistent"), ("mixed", "lumped"), ("free", "consistent")):
         with test.subTest(kind=kind, mass_mode=mass_mode):
             check_finite_differences(test, device, kind, mass_mode, True)
+
+
+def test_exact_tangent_of_a_compressed_gel(test, device):
+    """Compressed elements lose a part of their Hessian to the projection; ``tet_search_tangent="exact"`` keeps it in
+    the joint rows and between them and the free vertices as well."""
+    for kind, volume_average in (("mixed", False), ("free", True)):
+        with test.subTest(kind=kind, volume_average=volume_average):
+            check_finite_differences(
+                test, device, kind, "consistent", volume_average, stretch=0.85, tet_search_tangent="exact"
+            )
+    with test.assertRaisesRegex(AssertionError, "not less than 1e-09"):
+        check_finite_differences(test, device, "mixed", "consistent", False, stretch=0.85)
 
 
 def equivalent_model(solver, model, kind, joint_q, device, com=(0.003, -0.002, 0.004)):
@@ -919,6 +931,25 @@ def test_negative_bond_curvature_falls_back(test, device):
         test.assertEqual(record["linear_direction_attempts"][0]["failure_reason"], "linear_non_positive_curvature")
         test.assertEqual(record["projected_search"][0], 0)
         test.assertTrue(any(trial["accepted"] and trial["tangent"] == "projected" for trial in record["trials"]))
+        # With exact elements the round tries one regularization and then projects; otherwise it tries them in order.
+        orders = {
+            "exact": [("signed", 0.0), ("signed", 0.01), ("projected", 0.0)],
+            "projected": [("signed", 0.0), ("signed", 1e-6)],
+        }
+        for form, order in orders.items():
+            solver = make_solver(
+                model, attachments, density, precision=precision, linear_max_iterations=200, tet_search_tangent=form
+            )
+            state = solver.create_state(dt=5e-3)
+            solver.step(state, solver._states.copy(state), solver.create_control(), None, 5e-3)
+            record = solver.last_stats.variational
+            attempts = [
+                (attempt["tangent"], attempt["regularization"]) for attempt in record["linear_direction_attempts"]
+            ]
+            test.assertEqual(attempts[: len(order)], order)
+            if form == "exact":
+                test.assertEqual(solver.last_stats.status, solver.Status.SUCCESS, solver.last_stats.failure_reason)
+                test.assertEqual(record["projected_search"], [0])
 
 
 def copy_steps(source, target, state, other):
@@ -1150,6 +1181,7 @@ cpu = [d for d in devices if wp.get_device(d).is_cpu]
 for function in (
     test_residual_and_tangent_match_finite_differences,
     test_averaged_volume_tangent_matches_finite_differences,
+    test_exact_tangent_of_a_compressed_gel,
     test_stiff_gel_moves_like_the_same_mass_in_its_link,
     test_prescribing_the_link_motion_gives_the_same_gel,
 ):

@@ -797,6 +797,19 @@ is not assembled; PCG applies it directly and the preconditioners see only its
 ``chebyshev`` no longer save iterations, and each of theirs costs more. A
 checkpoint resumes only with the option it was written with.
 
+Newton searches with the positive part of every element's tangent. A strongly
+squeezed element loses much of its tangent this way, more so with averaged volumes,
+and the rounds then gain little each. ``tet_search_tangent="exact"`` searches with the
+derivative of the element forces; a round that meets negative curvature tries a small
+regularization and then the positive parts. Forces and convergence checks are the
+same, so a step that converges gives the same solution within the tolerances with
+either form. In FP32, a soft pad whose edge folds under itself as it is dragged
+(0.3 mm cells) reached the limit of 30 rounds in 131 of 960 steps with the default
+and in 9 with the exact form. A part that buckles can instead cost more rounds and PCG
+iterations than with the default. The option needs
+``material_model="smith_log_stabilized"`` and ``contact_search_tangent="signed"``, and
+is part of the checkpoint identity.
+
 PCG preconditioner
 ~~~~~~~~~~~~~~~~~~
 

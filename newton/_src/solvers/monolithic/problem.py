@@ -175,6 +175,8 @@ class _MonolithicProblem:
         self.evaluating_trial = False
         # The form of the shells' current element tangents.
         self._projected_shells = False
+        #: Whether the next assembly keeps only the positive part of every tet element (``tet_search_tangent``).
+        self.projects_tets = True
         self.flags = wp.zeros(1 + len(self.checks) + int(self._physical_bound), dtype=int, device=solver.model.device)
         # Cable-only FP32 CUDA graph scenes add the assembled operator terms to the physical bound, only in the
         # evaluations that ask for the check (these work arrays select that mode).
@@ -315,7 +317,7 @@ class _MonolithicProblem:
             assembly.global_scalar_triplets.values,
             assembly.ax_internal_triplets.values,
         ]
-        solver._graphs.run("problem_assemble", (), buffers, execute)
+        solver._graphs.run("problem_assemble", () if self.projects_tets else ("exact tets",), buffers, execute)
         for producer in self.interactions:
             producer.assemble(solver, assembly, dt)
         for index, (owner, field, _, _) in enumerate(self._assembly_bindings):
@@ -442,14 +444,15 @@ class _MonolithicProblem:
         """Whether projecting the contact tangent (removing negative local contact curvature) changes this
         evaluation's search tangent: the shape contact pool records signed curvature weights and turning-frame
         blocks, the cable contact pool the second-order blocks of its pair distances. Projecting also drops the
-        second-order term of bonded tet vertices. Exact shell tangents are projected with it and are not inspected:
-        without bending stress and compression the projection leaves them as they were, and a projected round repeats
-        the failed one."""
+        second-order term of bonded tet vertices. Exact shell and tet tangents are projected with it and are not
+        inspected: where they have no negative part the projection leaves them as they were, and a projected round
+        repeats the failed one."""
         contact = getattr(self.solver, "_contact", None)
         cable = getattr(self.solver, "_cable_contact", None)
         attachment = getattr(self.solver, "_attachment", None)
         return (
             self._exact_shells
+            or self._exact_tets
             or (contact is not None and contact.has_negative_curvature())
             or (cable is not None and cable.has_negative_curvature())
             or (attachment is not None and attachment.has_curvature())
@@ -459,6 +462,17 @@ class _MonolithicProblem:
     def _exact_shells(self):
         batch = getattr(self.solver, "_cloth_batch", None)
         return batch is not None and batch.objective.exact_tangent
+
+    @property
+    def _exact_tets(self):
+        return self.solver._has_tet and self.solver._options.tet_search_tangent == "exact"
+
+    @property
+    def projects_early(self):
+        """Whether a round that meets negative curvature tries one regularization and then searches with the projected
+        tangent, instead of climbing all of them first. Projected tets leave the matrix positive definite for one more
+        assembly; the ladder costs a failed solve at every step and may end far towards the gradient."""
+        return self._exact_tets
 
     def _form_shells(self, project):
         """Give the shells' element tangents the form this assembly needs. Evaluations build the exact form, so only
@@ -482,10 +496,16 @@ class _MonolithicProblem:
 
     def linearize(self, iteration, *, search=False, project_contact=False):
         """Assemble and scale the Newton matrix at the accepted iterate. A search assembly projects the contact
-        tangent when ``contact_search_tangent`` asks for it or ``project_contact`` is set."""
+        tangent when ``contact_search_tangent`` asks for it or ``project_contact`` is set. Only a search assembly
+        takes the exact tet tangent: the assembly that checks an iterate no round has assessed has no second form to
+        try if it meets a non-positive diagonal."""
         project = search and (self.search_projects_contact or project_contact)
         self._form_shells(project)
-        return self.solver._assemble(iteration, device_result=True, project_contact=project)[1]
+        self.projects_tets = not (search and self._exact_tets and not project)
+        try:
+            return self.solver._assemble(iteration, device_result=True, project_contact=project)[1]
+        finally:
+            self.projects_tets = True
 
     def _interaction_buffers(self):
         """Storage the interaction producers' ``magnitude`` and ``coordinates`` read inside problem graphs."""

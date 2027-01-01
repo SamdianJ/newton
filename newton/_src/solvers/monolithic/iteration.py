@@ -111,6 +111,12 @@ def _curvature_failure(reason):
     )
 
 
+_EARLY_REGULARIZATION = 1e-2
+"""The one regularization that a round of exact tets tries after negative curvature, before it searches with the projected
+tangent (``problem.projects_early``). Smaller ones rarely make the tangent definite; larger ones shorten the direction so
+much that the projected tangent gains more."""
+
+
 def _needs_projected_search(accepted, projected, directed, failures):
     """Whether a Newton round's ladder that ended with ``failures`` may search again with the projected tangent:
     a signed round whose ladder found no direction (so evaluated no trial: the contact records are still the
@@ -338,6 +344,11 @@ def iterate(solver, dt):
             pcg = problem.pcg_config(limits)
             failures, directed, tangent = [], False, "projected" if projected else "signed"
             for retry, regularization in enumerate(config.regularization_values):
+                if problem.projects_early and _needs_projected_search(accepted, projected, directed, failures):
+                    if regularization < _EARLY_REGULARIZATION:
+                        continue
+                    if regularization > _EARLY_REGULARIZATION:
+                        break
                 self._metrics["regularization_retries"] += int(retry > 0)
                 self._metrics["lambda_value"] = regularization
                 try:

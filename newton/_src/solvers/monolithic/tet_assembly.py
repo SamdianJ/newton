@@ -111,7 +111,7 @@ def create_tet_assembly_workspace(
 ) -> TetAssemblyWorkspace:
     """Upload the fixed slot map and allocate reusable evaluation diagnostics in ``dtype``.
 
-    ``keep_blocks`` keeps every element's projected 12x12 block in ``smith_nodal`` after an assembly."""
+    ``keep_blocks`` keeps every element's 12x12 block in ``smith_nodal`` after an assembly, as it entered the tangent."""
     if pattern.elastic_block_slots.shape != (tet_count, 16):
         raise ValueError("tet_count disagrees with elastic slot map")
     if dtype not in (wp.float32, wp.float64):
@@ -525,6 +525,7 @@ def assemble_tet_residual_tangent(
     inv_dt_sq_buffer=None,
     fixed_target: wp.array[Any] | None = None,
     moving_particles: wp.array[int] | None = None,
+    project: bool = True,
 ) -> None:
     """Write exact residual and identical projected/inertial owner and global blocks.
 
@@ -534,7 +535,11 @@ def assemble_tet_residual_tangent(
     with ``fixed_target`` (one position per particle) they must instead sit on
     their target, with any step-start velocity. ``moving_particles`` (nonnegative) names the particles that are
     not fixed when some of them own no row (``tet_attachment``); by default these are the rows' particles.
+    Without ``project`` the blocks are the derivatives of the element forces, which can be indefinite; this needs a
+    workspace that keeps its blocks.
     """
+    if not project and workspace.smith_nodal is None:
+        raise ValueError("The exact tet tangent needs a workspace that keeps the element blocks")
     scalar = wp.float64 if candidate_particle_q.dtype == wp.vec3d else wp.float32
     matrix = wp.mat33d if scalar == wp.float64 else wp.mat33
     if (
@@ -604,7 +609,9 @@ def assemble_tet_residual_tangent(
                 particle_q_n, candidate_particle_q, scalar(native(min_det_f_guard)), workspace, scatter
             )
         projection = [workspace.smith_nodal, workspace.smith_valid, workspace.failure_flags, epsilon]
-        if scalar == wp.float32 and model.device.is_cuda:
+        if not project:
+            pass
+        elif scalar == wp.float32 and model.device.is_cuda:
             wp.launch(project_smith_elements, model.tet_count * 32, projection, device=model.device, block_dim=32)
         else:
             wp.launch(_project_elements, model.tet_count, projection, device=model.device)
