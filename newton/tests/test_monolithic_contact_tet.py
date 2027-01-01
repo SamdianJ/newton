@@ -52,6 +52,7 @@ from newton.solvers.experimental.monolithic import SolverMonolithic
 from newton.tests.test_monolithic_cable_contact import DENSITY, cable_input, strands
 from newton.tests.test_monolithic_contact_tet_geometry import fixture_body, grid_body, rotation
 from newton.tests.test_monolithic_material_state import snapshot
+from newton.tests.test_monolithic_tet_attachment import capture, dense_tangent
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 from scripts.monolithic_reference import tet_contact_criteria
 from scripts.monolithic_reference import tet_contact_oracle as oracle
@@ -948,6 +949,68 @@ def test_with_cloth_and_cable_contact(test, device):
     }
     test.assertGreater(cloth._candidate_count, 0)
     test.assertFalse(cloth_touched & tet_particles)
+
+
+def test_averaged_exact_tets_beside_contact_and_cloth(test, device):
+    """FP64: tet contact adds the same energy, residual and tangent to volume-averaged tets with the exact tangent as
+    to plain ones, beside a cloth with its own exact tangent; without the contact, whose tangent is Gauss-Newton, the
+    whole tangent is the derivative of the residual. Steps with all of them converge in both precisions."""
+    config = {**TILTED, "candidate_capacity": 1024}
+    exact = {"tet_search_tangent": "exact", "cloth_search_tangent": "exact"}
+    model, ranges, _, cloths = tet_model(device, tilted_pair(), cloth=True)
+    rng = np.random.default_rng(1)
+    source = model.state()
+    positions, tets = source.particle_q.numpy(), slice(ranges[0][0], ranges[-1][1])
+    positions[tets] += rng.uniform(-1.0e-4, 1.0e-4, positions[tets].shape).astype(np.float32)
+    source.particle_q.assign(positions)
+
+    def assembled(average, contact):
+        solver = make_solver(
+            model, tet_contact=config if contact else None, cloths=cloths, tet_volume_average=average, **exact
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)  # pre-compressed samples
+            capture(solver, solver.create_state(dt=DT, source=source), DT)
+        problem, count = solver._problem, solver._layout.scalar_dof_count
+        energy, residual, _ = problem.evaluate_accepted(DT)
+        energy, residual = float(energy), residual.numpy().copy()
+        problem.linearize(0, search=True)
+        operator = solver._linear._material_operator
+        test.assertEqual(operator is not None, average)
+        tangent = dense_tangent(solver) + (operator.dense() if average else 0.0)
+        if not contact:
+            step, direction = 1.0e-8, np.random.default_rng(2).uniform(-1, 1, count)
+            values = []
+            for sign in (1.0, -1.0):
+                solver._delta.assign(sign * step * direction)
+                solver._take_trial(1.0, DT)
+                values.append(problem.evaluate(solver._trial, DT, build_tangent=False)[1].numpy().copy())
+            expected = (values[0] - values[1]) / (2 * step)
+            np.testing.assert_allclose(tangent @ direction, expected, rtol=0, atol=1e-9 * np.abs(expected).max())
+        return energy, residual, tangent
+
+    both, averaged, touching, plain = (
+        assembled(average, contact) for average, contact in ((True, True), (True, False), (False, True), (False, False))
+    )
+    for name, *parts in zip(("energy", "residual", "tangent"), both, averaged, touching, plain, strict=True):
+        with_both, with_average, with_contact, without = (np.asarray(part) for part in parts)
+        added = with_contact - without
+        scale = np.abs(with_both).max()
+        with test.subTest(quantity=name):
+            test.assertGreater(np.abs(added).max(), 0.01 * scale)
+            test.assertGreater(np.abs(with_average - without).max(), 0.01 * scale)
+            np.testing.assert_allclose(with_both - with_average, added, rtol=0, atol=1e-12 * scale)
+    for precision in PRECISIONS:
+        solver = make_solver(
+            model, precision=precision, tet_contact=config, cloths=cloths, tet_volume_average=True, **exact
+        )
+        with warnings.catch_warnings(), test.subTest(precision=precision):
+            warnings.simplefilter("ignore", RuntimeWarning)
+            state, control = solver.create_state(dt=DT, source=source), solver.create_control()
+            for _ in range(5):
+                solver.step(state, state, control, dt=DT)
+                test.assertTrue(solver.last_stats.converged, solver.last_stats)
+            test.assertGreater(solver._tet_contact._candidate_count, 0)
 
 
 def test_invalid_configuration_names_the_field(test, device):
@@ -2471,6 +2534,7 @@ for _test in (
     test_slot_order_does_not_change_results,
     test_far_apart_matches_disabled,
     test_with_cloth_and_cable_contact,
+    test_averaged_exact_tets_beside_contact_and_cloth,
     test_invalid_configuration_names_the_field,
     test_initial_intersections,
     test_energy_residual_and_tangent,

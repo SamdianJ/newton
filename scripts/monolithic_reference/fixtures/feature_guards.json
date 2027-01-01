@@ -5909,6 +5909,7 @@
    "unit": {
     "cpu": [
      "TestFeatureSwitches.test_tactile_case_measures_the_press_and_its_control_leaves_out_the_feature",
+     "TestMonolithicContactTet.test_averaged_exact_tets_beside_contact_and_cloth_cpu",
      "TestTetVolumeAverage.test_cable_and_tet_together_cpu",
      "TestTetVolumeAverage.test_checkpoint_identity_cpu",
      "TestTetVolumeAverage.test_energy_and_forces_cpu",
@@ -5925,6 +5926,7 @@
      "TestTetVolumeAverage.test_tangent_cpu"
     ],
     "cuda": [
+     "TestMonolithicContactTet.test_averaged_exact_tets_beside_contact_and_cloth_cuda_0",
      "TestTetVolumeAverage.test_cable_and_tet_together_cuda_0",
      "TestTetVolumeAverage.test_checkpoint_identity_cuda_0",
      "TestTetVolumeAverage.test_energy_and_forces_cuda_0",
@@ -6616,6 +6618,7 @@
    "stage": "P14",
    "unit": {
     "cpu": [
+     "TestMonolithicContactTet.test_averaged_exact_tets_beside_contact_and_cloth_cpu",
      "TestMonolithicTetAttachment.test_exact_tangent_of_a_compressed_gel_cpu",
      "TestMonolithicTetTangent.test_buckling_falls_back_cpu",
      "TestMonolithicTetTangent.test_is_the_derivative_of_the_residual_cpu",
@@ -6630,6 +6633,7 @@
      "TestMonolithicTetTangent.test_squeezed_beam_takes_fewer_rounds_fp64_element_cpu"
     ],
     "cuda": [
+     "TestMonolithicContactTet.test_averaged_exact_tets_beside_contact_and_cloth_cuda_0",
      "TestMonolithicTetTangent.test_buckling_falls_back_cuda_0",
      "TestMonolithicTetTangent.test_is_the_derivative_of_the_residual_cuda_0",
      "TestMonolithicTetTangent.test_matches_the_oracle_cuda_0",

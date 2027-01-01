@@ -4,6 +4,8 @@
 """Exercise public P3 state, checkpoint and force ownership contracts."""
 
 import inspect
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -91,6 +93,36 @@ def test_checkpoint_atomicity(test, device):
 
 
 class TestMonolithicAPI(unittest.TestCase):
+    def test_experimental_monolithic_namespace_is_lazy(self):
+        """Defer importing the monolithic backend until its namespace is accessed."""
+        code = (
+            "import sys; import newton.solvers; "
+            "assert 'monolithic' in newton.solvers.experimental.__all__; "
+            "assert 'newton.solvers.experimental.monolithic' in sys.modules; "
+            "assert 'newton._src.solvers.monolithic' not in sys.modules; "
+            "assert 'SolverMonolithic' not in newton.solvers.__all__; "
+            "print('ok')"
+        )
+        result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+        self.assertEqual(result.stdout.strip(), "ok")
+
+    def test_experimental_monolithic_import(self):
+        """Resolve the monolithic solver through its canonical experimental import."""
+        code = (
+            "from newton.solvers.experimental.monolithic import SolverMonolithic; "
+            "import newton.solvers.experimental.monolithic as monolithic; "
+            "from newton.solvers import SolverBase; "
+            "assert monolithic.SolverMonolithic is SolverMonolithic; "
+            "assert monolithic.__all__ == ['MonolithicContactForces', 'MonolithicSurfaceField', 'SmoothSDFSet', 'SolverMonolithic', 'build_smooth_sdf', 'export_materials_usd', 'import_materials_usd']; "
+            "assert issubclass(SolverMonolithic, SolverBase); "
+            "assert not SolverMonolithic.supports_collision_pipeline; "
+            "assert 'SolverMonolithic' in dir(monolithic); "
+            "assert not hasattr(monolithic, 'SolverNonexistent'); "
+            "print('ok')"
+        )
+        result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+        self.assertEqual(result.stdout.strip(), "ok")
+
     def test_explicit_constructor_and_base_boundary(self):
         parameters = inspect.signature(SolverMonolithic).parameters
         self.assertFalse(any(p.kind == p.VAR_KEYWORD for p in parameters.values()))

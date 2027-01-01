@@ -172,7 +172,7 @@ box with one edge 1 mm below a plane. Same-tree pairs use their own
 ``self_collision["box_sample_spacing"]``. Both rules integrate surface area.
 Finite samples can still miss an edge or corner between points.
 
-The inspection capture (schema 5) includes ``contact_gap`` [m] and
+The inspection capture (schema 9) includes ``contact_gap`` [m] and
 ``contact_normal_force`` [N] for each published shape-contact pool record,
 in ``contact_identity`` order. The gap includes the contact offsets. The force
 is the magnitude of the applied normal component after orientation weighting.
@@ -455,7 +455,10 @@ limitations affects FP64.
 Each Newton direction reduces the scaled residual by ``linear_tolerance`` or
 reaches half of every row tolerance; a direction whose residual reaches the
 rounding of ``|A| |y|`` is also accepted, capped at 1e-2 of the right-hand
-side.
+side. Both are norms over the block of rows that is judged. In a scene with
+``tet_attachment`` the cap is 1e-2 of the whole system's right-hand side for
+every block, because a load on the joints alone moves the bonded tets, whose own
+rows then have no right-hand side.
 Force results are independent read-only NumPy snapshots; check ``force_valid``
 and ``force_generation`` before using them. Stopped publication under an opt-in
 production policy is not convergence. Reset with ``reset_state(state, dt=...)``.
@@ -922,7 +925,9 @@ is farthest off. Pass it the ``dt`` of the following steps.
 ``solver.get_attachment_wrenches(state)`` returns the force [N] and moment [N m]
 of each bonded body on its link in the world frame, about the link's center of
 mass. At rest it is the weight of the body plus the loads on it, contact
-included.
+included. ``solver.get_contact_forces(state)`` lists contact on the bonded
+vertices in ``particle_force``, and its effect on the joints in ``joint_force``;
+the ``body_wrench`` of the link holds only contact on the link's own shapes.
 
 In FP32 the rounding allowance of every vertex grows with the distance it moves
 in a step, and with it the force that may stay unbalanced. A pad of 3125 vertices

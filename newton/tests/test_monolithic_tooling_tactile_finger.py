@@ -4,6 +4,7 @@
 """The driven finger of the tactile layer (P14 E2F): its schedule, its record and every gate of its judge."""
 
 import copy
+import hashlib
 import json
 import tempfile
 import unittest
@@ -568,6 +569,24 @@ class TestMonolithicTactileFinger(unittest.TestCase):
         self.assertAlmostEqual(volumes.sum(), 0.0144**2 * pad["thickness_m"], places=15)
         np.testing.assert_array_equal(np.unique(points[bonded, 2]), [pad["thickness_m"]])
         self.assertEqual(points[:, 2].min(), 0.0)
+
+    def test_refuses_a_pad_from_another_mesh(self):
+        """One changed byte of the mesh and no pad is built: the run and the judge both make it with ``pad_mesh``."""
+        recipe = json.loads((run_pr_e2e.FIXTURES / "tactile_layer_e2_frozen_v1.json").read_text())
+        corners = np.arange(18, dtype="<f4").reshape(2, 3, 3)
+        facets = b"".join(bytes(12) + triangle.tobytes() + bytes(2) for triangle in corners)
+        data = bytearray(bytes(80) + len(corners).to_bytes(4, "little") + facets)
+        digest = hashlib.sha256(data).hexdigest()
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(scenes, "ROOT", Path(folder)):
+            path = Path(folder) / "tip.stl"
+            path.write_bytes(data)
+            np.testing.assert_array_equal(scenes.surface_mesh("tip.stl", digest), corners)
+            data[-1] ^= 1
+            path.write_bytes(data)
+            for variant in recipe["variants"].values():
+                pad = {**recipe["pad"], **variant.get("pad", {}), "mesh": "tip.stl", "mesh_sha256": digest}
+                with self.assertRaisesRegex(ValueError, "tip.stl is not the mesh of the recipe"):
+                    scenes.pad_mesh(pad)
 
 
 if __name__ == "__main__":
