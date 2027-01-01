@@ -68,6 +68,7 @@ from .solver_types import (
     _StepFailure,
 )
 from .step_input import RolledBackInput
+from .surface_field import SurfaceReader, require_published
 from .tet_assembly import (
     build_tet_triplet_pattern,
     create_tet_assembly_workspace,
@@ -985,6 +986,7 @@ class SolverMonolithic(SolverBase):
         self._force_status = wp.zeros(3, dtype=int, device=device)
         # Scratch states are allocated on first use, with the caller's legal initial dt.
         self._original = self._accepted = self._trial = None
+        self._surface_readers = {}
         self._step_generation = self._assembly_sequence = 0
         self._last_stats = self.Stats(self.Status.NOT_RUN)
         # The input of the last step when it rolled back, else None (see ``step``).
@@ -1498,6 +1500,39 @@ class SolverMonolithic(SolverBase):
             "generation": int(history.force_generation.numpy()[0]),
             "valid": bool(history.force_valid.numpy()[0]),
         }
+
+    def read_surface_field(self, state, tet=None, *, out=None):
+        """Read the shape contact on the surface of a tet body from the state the last step published.
+
+        Returns a :class:`MonolithicSurfaceField`: position, normal, area, displacement, normal and shear traction and
+        stick or slip at three points of every surface triangle, and the resultants, in the frame of the link the body
+        is bonded to (the world without a bond). Contact with cloth, cables and other tets is not included.
+
+        Args:
+            state: The state the last :meth:`step` wrote, unchanged since; anything else raises ``ValueError``.
+            tet: Number of the tet body; may be left out when the Model has one.
+            out: A field returned earlier for the same body, to be overwritten instead of allocating a new one.
+
+        The arrays stay on the device; the check of ``state`` reads one number back. Nothing is allocated before the
+        first call, and reading does not change later steps.
+        """
+        device = wp.get_device(self.model.device)
+        if device.is_cuda and device.is_capturing:
+            raise RuntimeError("read_surface_field cannot run during CUDA graph capture; it synchronizes with the host")
+        numbers = sorted(actor.source_index for actor in self._actors.actors if actor.kind == "tet")
+        if tet is None and len(numbers) == 1:
+            tet = numbers[0]
+        if isinstance(tet, (bool, np.bool_)) or not isinstance(tet, (int, np.integer)) or tet not in numbers:
+            raise ValueError(f"tet must be one of the tet bodies {numbers}, not {tet!r}")
+        require_published(self, state)
+        reader = self._surface_readers.get(int(tet))
+        if reader is None:
+            reader = self._surface_readers[int(tet)] = SurfaceReader(self, int(tet))
+        if out is None:
+            out = reader.allocate()
+        elif out.triangles is not reader.triangles:
+            raise ValueError(f"out is not a field of tet {tet} of this solver")
+        return reader.read(state, out)
 
     def save_checkpoint(self, state, path):
         """Atomically save complete NPZ state, appending .npz as in NumPy's path API."""

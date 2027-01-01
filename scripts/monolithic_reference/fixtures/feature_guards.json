@@ -6296,6 +6296,7 @@
      "TestMonolithicLongRows.test_solves_reach_the_stopping_rule_cpu",
      "TestMonolithicLongRows.test_the_check_of_a_direction_adds_the_same_way_cpu",
      "TestMonolithicLongRows.test_worlds_keep_their_own_chunks_cpu",
+     "TestMonolithicTactileFinger.test_a_field_without_a_number_fails",
      "TestMonolithicTactileFinger.test_committed_gates_fit_the_committed_recipe",
      "TestMonolithicTactileFinger.test_control_may_stop_once_it_has_failed",
      "TestMonolithicTactileFinger.test_each_gate_fails_alone",
@@ -6304,10 +6305,13 @@
      "TestMonolithicTactileFinger.test_friction_against_the_drag",
      "TestMonolithicTactileFinger.test_only_a_press_has_a_reference",
      "TestMonolithicTactileFinger.test_record_problems_are_named",
+     "TestMonolithicTactileFinger.test_a_phase_without_contact_fails",
+     "TestMonolithicTactileFinger.test_rim_of_the_pad_is_told_apart",
      "TestMonolithicTactileFinger.test_samples_lie_on_the_pressed_face",
      "TestMonolithicTactileFinger.test_scene_and_options_are_those_of_the_recipe",
      "TestMonolithicTactileFinger.test_schedule_and_pad",
      "TestMonolithicTactileFinger.test_sticking_is_the_way_the_face_does_not_follow",
+     "TestMonolithicTactileFinger.test_surface_of_the_pad",
      "TestMonolithicTactileFinger.test_unfinished_way_is_missing",
      "TestMonolithicTactileFinger.test_verdict_needs_a_control_that_fails",
      "TestMonolithicTetAttachment.test_a_failed_step_returns_its_input_cpu",
@@ -6493,6 +6497,113 @@
      "inputs/sharpa"
     ],
     "expected_s": 450
+   }
+  },
+  {
+   "id": "surface-field-readout",
+   "stage": "P14",
+   "unit": {
+    "cpu": [
+     "TestMonolithicTactileGrip.test_block_is_held_until_the_pull_beats_friction",
+     "TestMonolithicTactileGrip.test_committed_gates_fit_the_committed_recipe",
+     "TestMonolithicTactileGrip.test_creep_is_the_way_over_the_pressed_face",
+     "TestMonolithicTactileGrip.test_each_gate_fails_alone",
+     "TestMonolithicTactileGrip.test_record_problems_are_named",
+     "TestMonolithicTactileGrip.test_scene_and_options_are_those_of_the_recipe",
+     "TestMonolithicTactileGrip.test_schedule",
+     "TestMonolithicTactileGrip.test_verdict_needs_the_control",
+     "TestSurfaceField.test_a_body_without_targets_is_refused",
+     "TestSurfaceField.test_displacement_leaves_out_rigid_motion_cpu",
+     "TestSurfaceField.test_field_matches_the_contacts_cpu",
+     "TestSurfaceField.test_field_turns_with_the_link_cpu",
+     "TestSurfaceField.test_friction_state_follows_the_slip_cpu",
+     "TestSurfaceField.test_friction_state_on_the_law",
+     "TestSurfaceField.test_only_the_published_state_is_read",
+     "TestSurfaceField.test_points_without_friction_count_as_sliding_cpu",
+     "TestSurfaceField.test_reading_changes_nothing_cpu",
+     "TestSurfaceField.test_rolled_back_steps_are_refused_cpu",
+     "TestSurfaceField.test_shapes_at_one_point_add_up_cpu",
+     "TestSurfaceField.test_state_of_the_largest_force_counts_cpu",
+     "TestSurfaceField.test_stopped_steps_are_marked_cpu"
+    ],
+    "cuda": [
+     "TestSurfaceField.test_displacement_leaves_out_rigid_motion_cuda_0",
+     "TestSurfaceField.test_field_matches_the_contacts_cuda_0",
+     "TestSurfaceField.test_field_turns_with_the_link_cuda_0",
+     "TestSurfaceField.test_friction_state_follows_the_slip_cuda_0",
+     "TestSurfaceField.test_points_without_friction_count_as_sliding_cuda_0",
+     "TestSurfaceField.test_reading_changes_nothing_cuda_0",
+     "TestSurfaceField.test_rolled_back_steps_are_refused_cuda_0",
+     "TestSurfaceField.test_shapes_at_one_point_add_up_cuda_0",
+     "TestSurfaceField.test_state_of_the_largest_force_counts_cuda_0",
+     "TestSurfaceField.test_stopped_steps_are_marked_cuda_0"
+    ]
+   },
+   "pr": [
+    "tactile-finger-short/fp32"
+   ],
+   "daily": {
+    "job": "stage::fp32::feature/surface-field-readout",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/tactile_layer_e3_frozen_v1.json",
+     "scripts/monolithic_reference/fixtures/tactile_layer_e3_gates_frozen_v1.json"
+    ],
+    "command": [
+     [
+      "run_tactile_layer",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/tactile_layer_e3_frozen_v1.json",
+      "--variant",
+      "block",
+      "--precision",
+      "fp32",
+      "--device",
+      "cuda:0",
+      "--graph",
+      "--output",
+      "{output}/block"
+     ],
+     [
+      "run_tactile_layer",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/tactile_layer_e3_frozen_v1.json",
+      "--variant",
+      "block",
+      "--precision",
+      "fp32",
+      "--device",
+      "cuda:0",
+      "--graph",
+      "--output",
+      "{output}/block-control",
+      "--without",
+      "friction"
+     ],
+     [
+      "tactile_layer_criteria",
+      "E3",
+      "{output}/block",
+      "--gates",
+      "scripts/monolithic_reference/fixtures/tactile_layer_e3_gates_frozen_v1.json",
+      "--control",
+      "{output}/block-control",
+      "--output",
+      "{output}/criteria-E3.json"
+     ],
+     [
+      "feature_verdict",
+      "tactile-layer",
+      "{output}/criteria-E3.json",
+      "--expect-precision",
+      "fp32",
+      "--expect-device",
+      "cuda:0",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [],
+    "expected_s": 870
    }
   }
  ]

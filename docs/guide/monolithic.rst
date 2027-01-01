@@ -937,6 +937,46 @@ vertices; ``tet_contact``, ``cloth_inputs``, ``cable_inputs`` and the Kim materi
 are refused. As with rigid bodies, implicit Euler conserves linear momentum but
 damps rotation with an error proportional to the time step.
 
+What the surface of a tet body feels
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``solver.read_surface_field(state, tet)`` returns the contact of shapes with the
+surface of one tet body after a step, for a simulated tactile sensor for example:
+
+.. code-block:: python
+
+    solver.step(state, state, control, dt=dt)
+    field = solver.read_surface_field(state, tet=0)  # tet may be left out with one tet body
+    pressure = np.linalg.norm(field.normal_traction.numpy(), axis=1)
+    sliding = field.contact_state.numpy() == 2
+
+The :class:`~newton.solvers.experimental.monolithic.MonolithicSurfaceField` holds
+Warp arrays on the solver's device, with three points on every surface triangle:
+position, normal, area, displacement, normal and friction traction, and whether
+the point sticks or slides; besides the contact force and moment on the body and,
+for a bonded body, its wrench on the link. All of it is in the frame of the link the body
+is bonded to, or in the world without a bond. These are the points at which
+the solver evaluates contact, so ``area * (normal_traction + shear_traction)``
+adds up to ``force`` without interpolation. Pass ``out=field`` to overwrite an
+earlier field instead of allocating a new one.
+
+- Only the state that the last step published can be read; an older or edited
+  state raises ``ValueError``. After a step stopped without convergence the field
+  is that of its last iterate, and ``field.converged`` is false.
+- The state of a point follows from the friction law: 1 means that friction holds
+  it below its limit, at a creep below ``friction_velocity_scale``, 2 that it slides.
+  The limit of a step is that of the normal force at its start, so a point that is
+  first touched in this step has no friction yet and counts as sliding.
+- On a curved object the pressure at single points depends on the mesh: a flat
+  triangle with edges of 0.6 mm cuts 0.02 mm deep into a bar of 2 mm radius, as deep
+  as the contact itself sinks in. Peaks then grow with the contact stiffness and
+  shrink with a finer mesh. Compare averages over about one edge length, which
+  hardly depend on the stiffness, or refine the mesh.
+- Contact with cloth, cables and other tet bodies is not included, nor are surface
+  triangles whose vertices are all bonded or prescribed.
+- The first call builds the reader of a body; without it a run needs no more
+  memory than before, and reading does not change later steps.
+
 Contact between tet bodies
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 

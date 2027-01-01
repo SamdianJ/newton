@@ -114,6 +114,8 @@ curvature bending and no-contact loading/recovery.
 
 .. autoclass:: MonolithicContactForces
 
+.. autoclass:: MonolithicSurfaceField
+
 .. autoclass:: SmoothSDFSet
 
 .. autofunction:: build_smooth_sdf

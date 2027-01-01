@@ -33,15 +33,17 @@ import argparse
 import importlib
 import json
 import re
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 
-from . import tactile_finger_criteria as finger
+from . import tactile_finger_criteria, tactile_grip_criteria
 from .cloth_contact_run import _plain, write_json
 from .run_tactile_layer import enabled_features, frame_steps
 from .tactile_finger_scenes import SCENES as FINGER_SCENES
+from .tactile_grip_scenes import SCENES as GRIP_SCENES
 from .tactile_layer_scenes import feature_options, gel_slab, punch_mesh, scheduled_load, travel
 from .tactile_reference import SCHEMA as REFERENCE_SCHEMA
 from .tactile_reference import row_input
@@ -61,7 +63,9 @@ from .tet_stress_scenes import lame, tet_volumes
 
 SCHEMA = "tactile-layer-criteria/1"
 PRESSES = ("E1", "E1T", "E1b")
-SCENES = (*PRESSES, *FINGER_SCENES)
+JUDGES = dict.fromkeys(FINGER_SCENES, tactile_finger_criteria) | dict.fromkeys(GRIP_SCENES, tactile_grip_criteria)
+"""Scenes with pads on driven links, which need no reference table, and the module that judges them."""
+SCENES = (*PRESSES, *JUDGES)
 ARGUMENTS = frozenset(("recipe", "variant", "without", "precision", "device", "graph", "max_steps", "output"))
 GATES = {
     "gel": ("stopped", "min_det_f", "settled", "balance", "depth"),
@@ -115,13 +119,14 @@ def variant_of(run):
     return name, (recipe.get("variants") or {}).get(name)
 
 
-def on_finger(recipe):
-    return recipe.get("scene") in FINGER_SCENES
+def judge_of(recipe):
+    """The module that judges a scene with driven links, None for a press."""
+    return JUDGES.get(recipe.get("scene"))
 
 
 def planned_steps(recipe, spec):
-    if on_finger(recipe):
-        return finger.planned_steps(recipe, spec)
+    if judge_of(recipe):
+        return judge_of(recipe).planned_steps(recipe, spec)
     return len(spec["loads_n"]) * (int(recipe["ramp_steps"]) + int(recipe["hold_steps"]))
 
 
@@ -175,8 +180,8 @@ def _committed_file(source, sha, path, label):
 
 def option_problems(reported, recipe, spec, features):
     """The options the solver reports are those the features ask for."""
-    if on_finger(recipe):
-        return finger.option_problems(reported, recipe, spec, features)
+    if judge_of(recipe):
+        return judge_of(recipe).option_problems(reported, recipe, spec, features)
     wanted = feature_options(features, spec, stiffness=float(spec["contact_stiffness_pa_m"]))
     expected = {
         "alignment_policy": wanted.get("alignment_policy", "guard"),
@@ -198,8 +203,8 @@ def option_problems(reported, recipe, spec, features):
 
 def scene_problems(topology, recipe, spec, features=None):
     """The recorded meshes, material and timing are those the recipe describes; the bond of a finger is a feature."""
-    if on_finger(recipe):
-        return finger.scene_problems(topology, recipe, spec, features or {})
+    if judge_of(recipe):
+        return judge_of(recipe).scene_problems(topology, recipe, spec, features or {})
     if topology is None:
         return [("SCENE_MISMATCH", "the record has no topology")]
     checks = {
@@ -254,8 +259,8 @@ def record_problems(run):
         problems.append(f"the summary lists the stopped steps {listed}, the rows {stopped_steps(run)}")
     if counts["HARD_FAILURE"] != (summary.get("status") == "HARD_FAILURE") and rows:
         problems.append(f"{counts['HARD_FAILURE']} hard failure rows in a {summary.get('status')} run")
-    if on_finger(recipe):
-        return problems + finger.record_problems(run, spec)
+    if judge_of(recipe):
+        return problems + judge_of(recipe).record_problems(run, spec)
     ramp, hold, loads = int(recipe["ramp_steps"]), int(recipe["hold_steps"]), spec["loads_n"]
     if any(type(r.get("step")) is not int or not 1 <= r["step"] <= planned_steps(recipe, spec) for r in rows):
         return [*problems, "a step row lies outside the load schedule"]
@@ -394,7 +399,7 @@ def reference_problems(run, gates, reference):
     """Gel loads of the run without a reference row of the same input, or with one that is not accurate enough."""
     recipe, (name, spec) = run.manifest.get("recipe") or {}, variant_of(run)
     problems = []
-    if on_finger(recipe):
+    if judge_of(recipe):
         return problems
     for load in spec["loads_n"] if spec is not None and spec.get("target", "gel") == "gel" else ():
         try:
@@ -410,9 +415,9 @@ def reference_problems(run, gates, reference):
 def evaluate_run(run, gates, reference):
     """Gate results, per-load diagnostics and gates that cannot be evaluated, of one bound run."""
     recipe, (name, spec) = run.manifest["recipe"], variant_of(run)
-    if on_finger(recipe):
-        pad = Gel(run.topology, run.manifest["features"].get("volume_average", False))
-        return finger.evaluate_run(run, gates, spec, pad, len(stopped_steps(run)))
+    if judge_of(recipe):
+        gel = partial(Gel, averaged=run.manifest["features"].get("volume_average", False))
+        return judge_of(recipe).evaluate_run(run, gates, spec, gel, len(stopped_steps(run)))
     target = spec.get("target", "gel")
     results, missing, levels = {}, {}, []
 
@@ -469,7 +474,7 @@ def evaluator_identity():
     """Hashes of the judge and the modules it uses, its commit, tree status and newton import."""
     here = Path(__file__).resolve()
     names = ("run_tactile_layer", "tactile_layer_scenes", "tactile_reference", "tet_stress_criteria")
-    names += ("tactile_finger_scenes", "tactile_finger_criteria")
+    names += ("tactile_finger_scenes", "tactile_finger_criteria", "tactile_grip_scenes", "tactile_grip_criteria")
     names += ("tet_contact_criteria", "tet_stress_scenes", "cloth_contact_run", "run_tet_contact")
     files = [here, *(here.with_name(f"{name}.py") for name in names)]
     status, head = _git(here.parents[2], "status", "--porcelain", "--", *map(str, files)), None
@@ -526,7 +531,7 @@ def until_stop(run):
 def control_stops(run, wanted, gates, reference):
     """The steps of a control that stopped, and its gate over the part of the run before the first of them."""
     steps, early = stopped_steps(run), None
-    if steps and on_finger(run.manifest["recipe"]):
+    if steps and judge_of(run.manifest["recipe"]):
         early = evaluate_run(until_stop(run), gates, reference)[0].get(wanted["gate"])
     return {"steps": steps, "before": early}
 
@@ -625,12 +630,12 @@ def judge_controls(controls, runs, gates_path, gates, reference, scene):
 
 def evaluate(scene, runs, gates_path, reference_path, controls=()):
     """The criteria record of a scene; ``reference_path`` is None for a scene that is judged without a reference."""
-    on_pad = scene in FINGER_SCENES
+    on_pad = scene in JUDGES
     if on_pad != (reference_path is None):
         raise ValueError(f"{scene} is judged {'without' if on_pad else 'against'} a reference table")
     gates = json.loads(Path(gates_path).read_text())
     reference = None if on_pad else json.loads(Path(reference_path).read_text())
-    unknown = sorted(set(gates) - (finger.GATE_FIELDS if on_pad else GATE_FIELDS))
+    unknown = sorted(set(gates) - (JUDGES[scene].GATE_FIELDS if on_pad else GATE_FIELDS))
     if unknown:
         raise ValueError(f"Gates file has fields the judge does not understand: {unknown}")
     for wanted in (gates.get("controls") or {}).get(scene) or [None]:

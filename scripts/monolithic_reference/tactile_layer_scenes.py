@@ -20,7 +20,7 @@ import newton
 
 from .tet_stress_scenes import lame, tet_volumes
 
-FEATURES = ("volume_average", "projected_area", "stiffness_table", "attachment")
+FEATURES = ("volume_average", "projected_area", "stiffness_table", "attachment", "friction")
 
 
 def slab_lines(cell, fine_half_width, growth, half_width):

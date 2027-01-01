@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Record one variant of a tactile layer scene (P14 E1, E1T, E1b, E2F); ``tactile_layer_criteria`` judges the record.
+"""Record one variant of a tactile layer scene (P14 E1, E1T, E1b, E2F, E2, E3); ``tactile_layer_criteria`` judges the record.
 
     python -m scripts.monolithic_reference.run_tactile_layer --recipe <json> --variant <name> \\
         --precision fp32|fp64 --device cuda:0 --graph [--without FEATURE ...] [--max-steps N] --output <new dir>
@@ -10,7 +10,8 @@
 the feature yet. The manifest binds the run as in ``run_tet_stress``: source identity at the start and the end, the
 recipe bytes, every argument, and the options the solver reports. Every attempted step writes a row; frames are
 stored every ``frame_stride`` steps and at the end of every phase of the schedule. The scene of the recipe decides what
-a frame holds and when the active contact samples are stored (``tactile_layer_scenes``, ``tactile_finger_scenes``).
+a frame holds and when the active contact samples are stored (``tactile_layer_scenes``, ``tactile_finger_scenes``,
+``tactile_grip_scenes``).
 """
 
 import argparse
@@ -31,6 +32,8 @@ from .cloth_contact_run import _memory, _plain, publication, write_json
 from .run_tet_contact import step_row
 from .tactile_finger_scenes import SCENES as FINGER_SCENES
 from .tactile_finger_scenes import FingerScene
+from .tactile_grip_scenes import SCENES as GRIP_SCENES
+from .tactile_grip_scenes import GripScene
 from .tactile_layer_scenes import FEATURES, PressScene, frame_steps  # noqa: F401 (frame_steps: the judge)
 
 SOURCE = Path(__file__).resolve().parents[2]
@@ -78,6 +81,8 @@ def reported_options(solver):
 
 def scene_type(recipe):
     """The class that builds the recipe's scene."""
+    if recipe.get("scene") in GRIP_SCENES:
+        return GripScene
     return FingerScene if recipe.get("scene") in FINGER_SCENES else PressScene
 
 

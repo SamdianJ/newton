@@ -177,6 +177,33 @@ def bar_mesh(radius, half_length, segments=96):
     return points, np.concatenate(faces)
 
 
+def readout(solver, state, tet=0):
+    """The surface field of a pad where it is touched, for the judge: the arrays of ``read_surface_field``, the vertices
+    of each point's triangle from the nearest one on, and the force and the size of its normal part [N] that the captured
+    contacts put on the same points."""
+    field = solver.read_surface_field(state, tet)
+    names = ["contact_identity", "contact_source", "contact_normal_force", "contact_wrench"]
+    found = inspection.capture(solver, state, names)["arrays"]
+    mine, every = found["contact_source"] == -1, solver._contact._batch.all_samples
+    identity = found["contact_identity"][mine].astype(np.int64)
+    first = np.full(int(solver.model.tri_count), -1)
+    first[field.triangles.numpy()] = 3 * np.arange(len(field.triangles))
+    begin = first[every.faces.numpy()[identity]]
+    point = (begin + every.slots.numpy()[identity] % 3)[begin >= 0]
+    force = found["contact_wrench"][mine, 0, :3].astype(float)[begin >= 0]
+    captured, normal = np.zeros((len(field.position), 3)), np.zeros(len(field.position))
+    np.add.at(captured, point, force)
+    np.add.at(normal, point, found["contact_normal_force"][mine].astype(float)[begin >= 0])
+    touched = np.flatnonzero((field.contact_state.numpy() != 0) | captured.any(1))
+    names = ("position", "normal", "area", "displacement", "normal_traction", "shear_traction", "contact_state")
+    values = {name: getattr(field, name).numpy()[touched] for name in names}
+    values |= {name: getattr(field, name).numpy()[0] for name in ("force", "moment", "bond_force", "bond_moment")}
+    values |= {"body": np.int64(field.body), "captured": captured[touched], "captured_normal": normal[touched]}
+    corners = solver.model.tri_indices.numpy()[field.triangles.numpy()][touched // 3].astype(np.int64)
+    values["corners"] = np.take_along_axis(corners, (touched[:, None] + np.arange(3)) % 3, axis=1)
+    return {f"field_{name}": value for name, value in values.items()}
+
+
 class FingerScene:
     """Own the Model, solver, state and control of one finger."""
 
@@ -376,7 +403,8 @@ class FingerScene:
         return row
 
     def samples(self, step, stored):
-        """Active contact samples between the pad and the object at the stored steps: forces [N], gap and point [m]."""
+        """Active contact samples between the pad and the object at the stored steps: forces [N], gap and point [m];
+        with them the surface field of the pad (``readout``)."""
         if step not in stored:
             return None
         names = ["contact_identity", "contact_source", "contact_target"]
@@ -387,7 +415,7 @@ class FingerScene:
         corners = self.solver._contact.triangles.numpy()[every.faces.numpy()[identity]]
         weights = np.full((len(identity), 3), 1.0 / 6.0)
         weights[np.arange(len(identity)), every.slots.numpy()[identity] % 3] = 2.0 / 3.0
-        return {
+        return readout(self.solver, self.state) | {
             "point": np.einsum("ij,ijk->ik", weights, self.state.particle_q.numpy().astype(float)[corners]),
             "normal_force": arrays["contact_normal_force"][mine].astype(float),
             "force": arrays["contact_wrench"][mine, 0, :3].astype(float),

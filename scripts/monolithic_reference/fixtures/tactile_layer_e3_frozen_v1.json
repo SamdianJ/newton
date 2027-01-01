@@ -1,0 +1,79 @@
+{
+  "schema": "tactile-grip-recipe/1",
+  "status": "frozen",
+  "scene": "E3",
+  "description": "Two driven fingers with bonded gel pads grip a block, lift it off a table and have it pulled out sideways.",
+  "steps_per_second": 240,
+  "start_gap_m": 2e-05,
+  "frame_stride": 20,
+  "schedule": {
+    "close_m": 0.00027,
+    "lift_m": 0.005,
+    "pull_speed_m_s": 0.003,
+    "pull_ke_n_m": 2000.0,
+    "close_steps": 120,
+    "hold_steps": 120,
+    "lift_steps": 400,
+    "rest_steps": 80,
+    "pull_steps": 720
+  },
+  "pad": {
+    "thickness_m": 0.003,
+    "young_pa": 500000.0,
+    "poisson": 0.49,
+    "density_kg_m3": 1000.0,
+    "layers": 4,
+    "cell_m": 0.0006,
+    "fine_half_width_m": 0.0072,
+    "growth": 1.5,
+    "half_width_m": 0.007
+  },
+  "finger": {
+    "carriage_mass_kg": 0.1,
+    "link_mass_kg": 0.05,
+    "link_inertia_kg_m2": 1e-05,
+    "hinge_height_m": 0.02,
+    "lift_ke_n_m": 100000.0,
+    "lift_kd_n_s_m": 200.0,
+    "slide_ke_n_m": 20000.0,
+    "slide_kd_n_s_m": 20.0,
+    "hinge_ke_n_m": 20.0,
+    "hinge_kd_n_m_s": 0.05,
+    "link_half_height_m": 0.0025
+  },
+  "block": {
+    "half_extents_m": [
+      0.01,
+      0.017,
+      0.0125
+    ],
+    "mass_kg": 0.1
+  },
+  "table_half_extents_m": [
+    0.05,
+    0.05,
+    0.01
+  ],
+  "solver": {
+    "newton_max_iterations": 30,
+    "linear_max_iterations": 3000,
+    "normal_smoothing_m": 1e-06,
+    "friction_velocity_scale": 0.0003
+  },
+  "variants": {
+    "block": {
+      "friction_coefficient": 0.5,
+      "contact_stiffness_pa_m": 10000000000.0,
+      "stiffness_table": {
+        "default_pa_m": 100000000.0
+      },
+      "features": {
+        "volume_average": true,
+        "projected_area": true,
+        "stiffness_table": true,
+        "attachment": true,
+        "friction": true
+      }
+    }
+  }
+}

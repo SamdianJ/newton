@@ -7,8 +7,16 @@ Every gate is recomputed from the stored frames and contact samples:
 
 - ``bond``: how far the bonded vertices are from their place on the link, over the rounding of the numbers: of the
   stored frames, and of the step itself, which the solver reports before it puts them back on their place;
-- ``reaction``: the published wrench of the pad on the link against the contact force on the pad, its weight and its
-  rate of momentum, relative to the load (moments: load x half width of the pad);
+- ``readout``: the forces of ``read_surface_field`` against the other ways out of the solver: the force and its normal
+  part at every touched point against the captured contacts there, the resultant against the published forces on the
+  vertices, and the wrench on the link against the published one, relative to the load (moments: load x half width of
+  the pad). The gates ``reaction`` and ``slip`` use this field;
+- ``geometry``: its points, normals, areas and displacements against those of the stored vertices and link, over the
+  rounding of the numbers;
+- ``state``: the share of the normal force on points that it calls sticking or sliding against their speed over the
+  object, at the end of the hold and of both ways;
+- ``reaction``: the wrench of the pad on the link against the contact force on the pad, its weight and its rate of
+  momentum, relative to the load;
 - ``elastic``: the same wrench against the elastic force on the bonded vertices, recomputed from the stored positions,
   with their own share of contact, weight and momentum. A step puts the bonded vertices back on their place after it has
   balanced the forces, and a pad is so stiff across its thickness that the 1e-8 m this moves them in FP32 changes the
@@ -16,8 +24,8 @@ Every gate is recomputed from the stored frames and contact samples:
   (``Finger.resolution``) is subtracted; the rest is judged;
 - ``drive``: forces and torques of the three joints against that wrench, the weight and the inertia of the links (the
   torque relative to load x height of the hinge above the object);
-- ``slip``: at the end of the way forth and of the way back every sample slides against the motion: the friction summed
-  over the samples is the friction coefficient times the summed normal force, and all of it points along the drag;
+- ``slip``: at the end of the way forth and of the way back every point slides against the motion: the friction summed
+  over the points is the friction coefficient times the summed normal force, and all of it points along the drag;
 - ``stick``: before that the pad sticks on both ways: the longest part of the way on which the pressed face stays within
   ``FOLLOWS`` times what the finger moves, over the shear the pad gains on that way. A pad under dry friction that
   shears evenly has 1 or more; a face that slides from the start, or that slides backwards, has almost none;
@@ -29,6 +37,8 @@ Every gate is recomputed from the stored frames and contact samples:
 The press need not come to rest: every balance includes the inertia. How much the finger still sinks between the last two
 stored frames of the hold is reported, not judged.
 """
+
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -50,8 +60,25 @@ from .tactile_layer_scenes import feature_options
 from .tet_stress_criteria import _gate, _worse
 from .tet_stress_scenes import lame, tet_volumes
 
-GATES = ("stopped", "min_det_f", "bond", "reaction", "elastic", "drive", "slip", "stick", "penetration", "midplane")
+GATES = (
+    "stopped",
+    "min_det_f",
+    "bond",
+    "readout",
+    "geometry",
+    "state",
+    "reaction",
+    "elastic",
+    "drive",
+    "slip",
+    "stick",
+)
+GATES += ("penetration", "midplane")
 GATE_FIELDS = frozenset(("schema", "status", "description", "max_stopped_steps", "controls", *GATES[1:]))
+STICKS, SLIDES = 1, 2
+"""``contact_state`` of a point whose friction is below its limit, and at it."""
+POINT = np.array([2.0, 1.0, 1.0]) / np.array([3.0, 6.0, 6.0])
+"""Weights of a triangle's corners in the sample point nearest the first of them."""
 FOLLOWS = 0.2
 """A face that moves by less than this share of the finger's motion sticks: the friction law is smooth, so a face under
 friction below the limit still creeps, at up to ``friction_velocity_scale``."""
@@ -149,31 +176,45 @@ def record_problems(run, spec):
         return ["a step row lies outside the schedule"]
     if any(not np.isclose(r.get("load_n", np.nan), scheduled_load(schedule, r["step"])) for r in run.steps):
         problems.append("a step row carries another load than the schedule")
-    if run.frames is None:
-        return [*problems, "the record has no frames"]
-    expected = frame_steps(schedule, int(recipe["frame_stride"]), published)
-    if run.summary.get("status") != "HARD_FAILURE" and run.frames["step"].tolist() != expected:
-        problems.append(f"{len(run.frames['step'])} frames, the stride gives {len(expected)}")
-    if not all(np.isfinite(v).all() for v in run.frames.values()):
-        problems.append("a frame has a non-finite value")
-    if np.any(run.frames["joint_q"][0] != 0) or np.any(run.frames["joint_qd"][0] != 0):
-        problems.append("the finger does not start at rest at its Model position")
-    if run.topology is not None and not np.array_equal(run.frames["x"][0], run.topology["rest_positions"]):
-        problems.append("the pad does not start at rest")
-    wanted = {"fp32": np.float32, "fp64": np.float64}.get((run.manifest.get("arguments") or {}).get("precision"))
-    if run.frames["x"].dtype != wanted:
-        problems.append(f"the frames hold {run.frames['x'].dtype} positions")
-    if len(run.samples) != len(run.frames["step"]) - 1:
-        problems.append(f"{len(run.samples)} contact records for {len(run.frames['step']) - 1} frames after the start")
-        return problems
+    found = frame_problems(run, frame_steps(schedule, int(recipe["frame_stride"]), published))
+    if run.frames is None or len(run.samples) != len(run.frames["step"]) - 1:
+        return problems + found
+    problems += found
     for step, sample, total in zip(run.frames["step"][1:], run.samples, run.frames["contact_force"][1:], strict=True):
         normal, force = sample["normal_force"], sample["force"]
-        if len(normal) != len(force) or not (np.isfinite(normal).all() and np.isfinite(force).all()):
-            problems.append(f"the contact record of step {step} is not finite")
+        if len(normal) != len(force):
+            problems.append(
+                f"the contact record of step {step} has {len(force)} forces for {len(normal)} normal forces"
+            )
         elif len(normal) and normal.min() < 0:
             problems.append(f"the contact record of step {step} has a pulling normal force of {normal.min():.3g} N")
         elif np.abs(force.sum(0) - total.sum(0)).max() > 1e-4 * max(np.abs(total).sum(), 1e-9) and _bonded(run):
             problems.append(f"the contact samples of step {step} do not add up to the published force on the pad")
+    return problems
+
+
+def frame_problems(run, expected):
+    """Missing or contradictory frames of a scene that starts at rest, with one contact record for every later frame."""
+    if run.frames is None:
+        return ["the record has no frames"]
+    problems, frames = [], run.frames
+    if run.summary.get("status") != "HARD_FAILURE" and frames["step"].tolist() != expected:
+        problems.append(f"{len(frames['step'])} frames, the stride gives {len(expected)}")
+    if not all(np.isfinite(v).all() for v in frames.values()):
+        problems.append("a frame has a non-finite value")
+    if np.any(frames["joint_q"][0] != 0) or np.any(frames["joint_qd"][0] != 0):
+        problems.append("the finger does not start at rest at its Model position")
+    if run.topology is not None and not np.array_equal(frames["x"][0], run.topology["rest_positions"]):
+        problems.append("the pad does not start at rest")
+    wanted = {"fp32": np.float32, "fp64": np.float64}.get((run.manifest.get("arguments") or {}).get("precision"))
+    if frames["x"].dtype != wanted:
+        problems.append(f"the frames hold {frames['x'].dtype} positions")
+    if len(run.samples) != len(frames["step"]) - 1:
+        problems.append(f"{len(run.samples)} contact records for {len(frames['step']) - 1} frames after the start")
+    for step, sample in zip(frames["step"][1:], run.samples, strict=False):
+        found = [name for name, values in sample.items() if not np.isfinite(values).all()]
+        if found:
+            problems.append(f"the contact record of step {step} has a non-finite {', '.join(found)}")
     return problems
 
 
@@ -197,6 +238,20 @@ def rotation(q):
     )
 
 
+def surface_faces(tets):
+    """The outward triangles of tets of positive volume that belong to one tet only."""
+    faces = np.concatenate([tets[:, way] for way in ([0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3])])
+    _, first, count = np.unique(np.sort(faces, axis=1), axis=0, return_index=True, return_counts=True)
+    return faces[first[count == 1]]
+
+
+def _face_codes(faces, count):
+    """One number for every triangle among ``count`` vertices, the same whichever corner comes first."""
+    start = np.argmin(faces, axis=1)
+    a, b, c = (np.take_along_axis(faces, (start + n)[:, None] % 3, axis=1)[:, 0].astype(np.int64) for n in range(3))
+    return (a * count + b) * count + c
+
+
 class Finger:
     """Recompute forces of one frame from the positions, velocities and published contact forces."""
 
@@ -211,6 +266,10 @@ class Finger:
         self.thickness = float(self.gel.volume.sum() / (4 * self.pad.half.prod()))
         rest, pose = self.t["rest_positions"], self.t["body_q"][self.tip]
         self.offset = (rest[self.bonded] - pose[:3]) @ rotation(pose[3:])
+        self.surface = _face_codes(surface_faces(self.gel.tets), len(rest))
+        flat = (self.pad.points - self.pad.center) @ self.pad.turn
+        self.walls = np.abs(flat[:, :2]) >= self.pad.half * (1 - 1e-6)
+        self.walls = np.c_[self.walls & (flat[:, :2] > 0), self.walls & (flat[:, :2] < 0)]
 
     def mass_times(self, a):
         """The consistent mass matrix of the pad times one vector per vertex."""
@@ -253,16 +312,119 @@ class Finger:
                 found.append(np.abs(change[self.bonded]).sum() * np.abs(motion).max() / 2e-7 * deviation)
         return float(np.linalg.norm(found[::2])), float(np.linalg.norm(found[1::2]))
 
-    def reactions(self, k):
-        """The wrench of the pad on the link about its center: published, from the free body and from the bonded side."""
+    def field(self, k):
+        """The surface field of a frame in the world [N, N m], moments about the center of the link: the normal and the
+        friction force at the touched points, their resultant, and the wrench of the pad on the link."""
+        sample, pose = self.run.samples[k - 1], self.run.frames["body_q"][k][self.tip]
+        area = np.asarray(sample["field_area"], float)[:, None]
+        # A loose pad is read in the world.
+        turn, origin = (rotation(pose[3:]), np.zeros(3)) if sample["field_body"] >= 0 else (np.eye(3), pose[:3])
+        wrenches = []
+        for part in ("", "bond_"):
+            force, moment = turn @ sample[f"field_{part}force"], turn @ sample[f"field_{part}moment"]
+            wrenches.append(np.concatenate([force, moment - np.cross(origin, force)]))
+        return SimpleNamespace(
+            normal=area * sample["field_normal_traction"] @ turn.T,
+            friction=area * sample["field_shear_traction"] @ turn.T,
+            state=sample["field_contact_state"],
+            contact=wrenches[0],
+            bond=wrenches[1],
+        )
+
+    def readout(self, k, field):
+        """The largest force [N] and moment [N m] by which the surface field differs from the captured contacts, from
+        the published forces on the vertices and from the published wrench on the link."""
         frames = self.run.frames
-        x, contact = np.asarray(frames["x"][k], float), frames["contact_force"][k]
-        load = contact + self.mass_times(self.weight - (frames["xd"][k] - frames["xd_before"][k]) / self.dt)
-        arm = x - frames["body_q"][k][self.tip][:3]
-        side = (load - self.gel.forces(x))[self.bonded]
+        force = frames["contact_force"][k]
+        arm = np.asarray(frames["x"][k], float) - frames["body_q"][k][self.tip][:3]
+        total = np.concatenate([force.sum(0), np.cross(arm, force).sum(0)]) - field.contact
+        bond = frames["wrench"][k] - field.bond
+        sample = self.run.samples[k - 1]
+        points = np.linalg.norm(field.normal + field.friction - sample["field_captured"], axis=1)
+        normal = np.abs(np.linalg.norm(field.normal, axis=1) - sample["field_captured_normal"])
         return (
-            frames["wrench"][k],
-            np.concatenate([load.sum(0), np.cross(arm, load).sum(0)]),
+            float(np.max([*points, *normal, np.linalg.norm(total[:3]), np.linalg.norm(bond[:3])])),
+            float(np.max([np.linalg.norm(total[3:]), np.linalg.norm(bond[3:])])),
+        )
+
+    def geometry(self, k):
+        """The largest error of the points, displacements, normals and areas of the surface field against the stored
+        vertices and link, over the rounding of these; infinite for a triangle that is not on the pad's surface."""
+        sample, frames = self.run.samples[k - 1], self.run.frames
+        corners = sample["field_corners"]
+        if not len(corners):
+            return 0.0
+        if not np.isin(_face_codes(corners, len(self.t["rest_positions"])), self.surface).all():
+            return np.inf
+        loose, places = np.r_[np.zeros(6), 1.0], []
+        x, rest = (np.asarray(a, float)[corners] for a in (frames["x"][k], self.t["rest_positions"]))
+        for points, poses in ((rest, self.t["body_q"]), (x, frames["body_q"][k])):
+            pose = poses[self.tip] if sample["field_body"] >= 0 else loose
+            turn = rotation(pose[3:])
+            places.append((POINT @ points - pose[:3]) @ turn)
+        cross = np.cross(x[:, 1] - x[:, 0], x[:, 2] - x[:, 0])
+        size = np.linalg.norm(cross, axis=1)
+        low = size / np.linalg.norm(x - x[:, [1, 2, 0]], axis=2).max(1)  # the least height of the triangle
+        bound = 32 * np.finfo(np.float32).eps * (np.linalg.norm(x, axis=2).max(1) + np.linalg.norm(places[1], axis=1))
+        errors = [
+            np.linalg.norm(sample["field_position"] - places[1], axis=1),
+            np.linalg.norm(sample["field_displacement"] - (places[1] - places[0]), axis=1) / 2,
+            np.linalg.norm(sample["field_normal"] - cross / size[:, None] @ turn, axis=1) * low,
+            np.abs(6 * sample["field_area"] / size - 1) * low,
+        ]
+        return float(np.max(errors / bound))
+
+    def misjudged(self, k, field, chosen=slice(None), center=0.0, velocity=0.0, spin=(0.0, 0.0, 0.0)):
+        """The share of the normal force of the ``chosen`` points on those whose state contradicts their speed over the
+        object, which moves with ``velocity`` and turns with ``spin`` about ``center``: the friction of a step reaches its
+        limit at the slip ``friction_velocity_scale`` times the time step. All of it if nothing is touched."""
+        held = self.run.manifest["features"].get("friction", True)
+        scale = float(self.recipe["solver"]["friction_velocity_scale"]) if held else 0.0
+        corners = self.run.samples[k - 1]["field_corners"][chosen]
+        point, rate = (POINT @ np.asarray(self.run.frames[name][k], float)[corners] for name in ("x", "xd"))
+        slip = rate - velocity - np.cross(spin, point - center)
+        normal, state = field.normal[chosen], field.state[chosen]
+        size = np.linalg.norm(normal, axis=1)
+        if not size.sum() > 0:
+            return 1.0
+        up = normal / np.maximum(size, 1e-300)[:, None]
+        speed = np.linalg.norm(slip - (slip * up).sum(1, keepdims=True) * up, axis=1)
+        right = np.where(state == SLIDES, speed >= 0.99 * scale, (state == STICKS) & (speed <= 1.01 * scale))
+        return float(size[~right].sum() / size.sum())
+
+    def rim(self, k, field):
+        """What the four walls of the pad, where it was cut out, add to the contact of a frame: the points on them, their
+        share of the normal force, that of all triangles that reach them, and the depth of the deepest sample away from
+        those triangles over the thickness. A wall that folds under the pad carries a pressure the mesh does not resolve."""
+        sample, pose = self.run.samples[k - 1], self.run.frames["body_q"][k][self.tip]
+        corners = self.walls[sample["field_corners"]]
+        side, near = corners.all(1).any(1), corners.any((1, 2))
+        size = np.linalg.norm(field.normal, axis=1)
+        place = np.asarray(sample["field_position"], float)
+        if sample["field_body"] >= 0:
+            place = place @ rotation(pose[3:]).T + pose[:3]
+        inside = np.ones(len(sample["gap"]), dtype=bool)
+        if len(near):  # a phase may end without contact: its gates fail, this report must not
+            away = np.linalg.norm(np.asarray(sample["point"], float)[:, None] - place, axis=2)
+            inside = ~near[np.argmin(away, axis=1)]
+        total = max(float(size.sum()), 1e-300)
+        return {
+            "side_points": int(side.sum()),
+            "side_share": float(size[side].sum()) / total,
+            "rim_share": float(size[near].sum()) / total,
+            "penetration_inside": max(-float(np.min(sample["gap"][inside], initial=0.0)), 0.0) / self.thickness,
+        }
+
+    def reactions(self, k, field):
+        """The wrench of the pad on the link about its center: as read, from the free body and from the bonded side."""
+        frames = self.run.frames
+        x = np.asarray(frames["x"][k], float)
+        body = self.mass_times(self.weight - (frames["xd"][k] - frames["xd_before"][k]) / self.dt)
+        arm = x - frames["body_q"][k][self.tip][:3]
+        side = (body + frames["contact_force"][k] - self.gel.forces(x))[self.bonded]
+        return (
+            field.bond,
+            field.contact + np.concatenate([body.sum(0), np.cross(arm, body).sum(0)]),
             np.concatenate([side.sum(0), np.cross(arm[self.bonded], side).sum(0)]),
         )
 
@@ -283,20 +445,24 @@ class Finger:
         )
 
 
-def friction(sample, sign, radius=None):
-    """Friction and normal force summed over the samples [N], the total force on the pad [N], and the share of the
-    friction that points against a motion along ``sign`` times x: on a flat top, or across a bar of the ``radius``."""
-    normal, force = np.asarray(sample["normal_force"], float), np.asarray(sample["force"], float)
-    tangential = np.sqrt(np.maximum((force**2).sum(1) - normal**2, 0.0))
-    # Across the bar the friction has the size the normal force leaves; it points to the side of the surface normal,
-    # which passes through the axis of the bar, on which the force lies.
-    across = np.sqrt(np.maximum(force[:, 0] ** 2 + force[:, 2] ** 2 - normal**2, 0.0))
-    lean = force[:, 0]
-    if radius is not None:
-        point = np.asarray(sample["point"], float)
-        lean = force[:, 0] * (point[:, 2] + radius) - force[:, 2] * point[:, 0]
-    against = -sign * float((np.sign(lean) * across).sum()) / max(float(tangential.sum()), 1e-300)
-    return float(tangential.sum()), float(normal.sum()), force.sum(0), against
+def friction(field, sign):
+    """Friction and normal force summed over the points an object touches from below [N], the share of the friction
+    that points against a motion along ``sign`` times x, measured along the surface touched there, and the share of the
+    normal force on points that slide."""
+    below = field.normal[:, 2] > 0  # a link presses a loose pad from above
+    normal, force = field.normal[below], field.friction[below]
+    up = normal / np.linalg.norm(normal, axis=1)[:, None]
+    ahead = [1.0, 0.0, 0.0] - up[:, :1] * up
+    ahead /= np.linalg.norm(ahead, axis=1)[:, None]
+    tangential = float(np.linalg.norm(force, axis=1).sum())
+    against = -sign * float((force * ahead).sum()) / max(tangential, 1e-300)
+    size = np.linalg.norm(normal, axis=1)
+    return (
+        tangential,
+        float(size.sum()),
+        against,
+        float(size[field.state[below] == SLIDES].sum()) / max(float(size.sum()), 1e-300),
+    )
 
 
 def sticking(run, begin, end, free):
@@ -318,50 +484,65 @@ def sticking(run, begin, end, free):
 # ---- evaluation -------------------------------------------------------------------------------
 
 
-def evaluate_run(run, gates, spec, gel, stopped):
-    """Gate results, per-phase diagnostics and gates that cannot be evaluated, of one bound run."""
-    recipe, frames, results, missing = run.manifest["recipe"], run.frames, {}, {}
-    schedule, finger = recipe["schedule"], Finger(run, gel, spec)
-    load, height = float(schedule["load_n"]), hinge_height(recipe["finger"], finger.pad)
+class Results(dict):
+    """The worst value of every gate."""
+
+    def judge(self, key, value, limit, bound=None):
+        options = {} if bound is None else {"bound": bound}
+        gate = _gate(value >= limit if bound == "min" else value <= limit, float(value), limit, **options)
+        if key not in self or _worse(gate, self[key]):
+            self[key] = gate
+
+
+def judge_pad(finger, k, results, gates, worst, load, deviation):
+    """The gates ``bond``, ``readout``, ``geometry``, ``reaction`` and ``elastic`` of one pad in frame ``k``, whose step moved
+    the bonded vertices by ``deviation``; returns its surface field."""
     wide = float(finger.pad.half.max())
+    ratio, distance = finger.bond(k)
+    results.judge("bond", ratio, float(gates["bond"]))
+    field = finger.field(k)
+    error = finger.readout(k, field)
+    error = float(np.max([error[0] / load, error[1] / (load * wide)]))
+    results.judge("readout", error, float(gates["readout"]))
+    shape = finger.geometry(k)
+    results.judge("geometry", shape, float(gates["geometry"]))
+    read, free, side = finger.reactions(k, field)
+    known = finger.resolution(k, deviation) if deviation else (0.0, 0.0)
+    found = {"readout": error, "geometry": shape, "bond_m": distance}
+    found["resolution"] = max(known[0] / load, known[1] / (load * wide))
+    for name, other, slack in (("reaction", free, (0.0, 0.0)), ("elastic", side, known)):
+        error = np.linalg.norm(read[:3] - other[:3]), np.linalg.norm(read[3:] - other[3:])
+        found[name] = float(np.max([error[0] / load, error[1] / (load * wide)]))
+        over = np.max([(error[0] - slack[0]) / load, (error[1] - slack[1]) / (load * wide), 0.0])
+        results.judge(name, over, float(gates[name]))
+    for name, value in found.items():
+        worst[name] = max(worst[name], value)
+    return field
+
+
+def evaluate_run(run, gates, spec, gel_of, stopped):
+    """Gate results, per-phase diagnostics and gates that cannot be evaluated, of one bound run; ``gel_of`` gives the
+    elastic forces of the pad from the topology."""
+    gel = gel_of(run.topology)
+    recipe, frames, results, missing = run.manifest["recipe"], run.frames, Results(), {}
+    schedule, finger, judge = recipe["schedule"], Finger(run, gel, spec), results.judge
+    load, height = float(schedule["load_n"]), hinge_height(recipe["finger"], finger.pad)
     block = spec["object"]["kind"] == "block"
     middle = float(spec["object"]["half_extents_m"][2] if block else spec["object"]["radius_m"])
     # How far each step moved the bonded vertices when it put them back; a loose pad is not put back.
     moved = {row["step"]: row.get("bond_deviation_m") if _bonded(run) else 0.0 for row in run.steps}
-
-    def judge(key, value, limit, **options):
-        gate = _gate(
-            value >= limit if options.get("bound") == "min" else value <= limit, float(value), limit, **options
-        )
-        if key not in results or _worse(gate, results[key]):
-            results[key] = gate
-
     judge("stopped", stopped, int(gates["max_stopped_steps"]))
-    judge(
-        "min_det_f",
-        min(float(gel.determinants(x)[1].min()) for x in frames["x"]),
-        float(gates["min_det_f"]),
-        bound="min",
-    )
-    worst = dict.fromkeys(("reaction", "elastic", "resolution", "slide", "lift", "hinge", "bond_m"), 0.0)
+    judge("min_det_f", min(float(gel.determinants(x)[1].min()) for x in frames["x"]), float(gates["min_det_f"]), "min")
+    names = ("readout", "geometry", "reaction", "elastic", "resolution", "slide", "lift", "hinge", "bond_m")
+    worst = dict.fromkeys(names, 0.0)
     for k in range(1, len(frames["step"])):
-        ratio, distance = finger.bond(k)
-        judge("bond", ratio, float(gates["bond"]))
-        published, free, side = finger.reactions(k)
         deviation = moved.get(int(frames["step"][k]))
         if deviation is None:
             missing["elastic"] = missing["bond"] = "a published step has no bond_deviation_m"
-        known = finger.resolution(k, deviation) if deviation else (0.0, 0.0)
-        for name, other, slack in (("reaction", free, (0.0, 0.0)), ("elastic", side, known)):
-            error = np.linalg.norm(published[:3] - other[:3]), np.linalg.norm(published[3:] - other[3:])
-            worst[name] = max(worst[name], float(error[0] / load), float(error[1] / (load * wide)))
-            over = max((error[0] - slack[0]) / load, (error[1] - slack[1]) / (load * wide), 0.0)
-            judge(name, over, float(gates[name]))
-        worst["resolution"] = max(worst["resolution"], known[0] / load, known[1] / (load * wide))
+        judge_pad(finger, k, results, gates, worst, load, deviation)
         for name, value, size in zip(("slide", "lift", "hinge"), finger.joints(k), (1.0, 1.0, height), strict=True):
             worst[name] = max(worst[name], abs(value) / (load * size))
             judge("drive", abs(value) / (load * size), float(gates["drive"]))
-        worst["bond_m"] = max(worst["bond_m"], distance)
         gaps = run.samples[k - 1]["gap"]
         judge(
             "penetration", max(-float(np.min(gaps, initial=0.0)), 0.0) / finger.thickness, float(gates["penetration"])
@@ -381,19 +562,26 @@ def evaluate_run(run, gates, spec, gel, stopped):
         height_now, before = frames["joint_q"][k, 1], frames["joint_q"][k - 1, 1]
         sinks = float(abs(height_now - before) / abs(height_now))
         levels.append({"phase": "hold", "depth_m": float(-height_now - run.topology["start_gap"][0]), "sinks": sinks})
+        field = finger.field(k)
+        levels[-1] |= finger.rim(k, field)
+        judge("state", finger.misjudged(k, field, field.normal[:, 2] > 0), float(gates["state"]))
     mu = float(spec["friction_coefficient"])
     for phase, begin, end, sign in (("forth", held, forth, 1.0), ("back", forth, back, -1.0)):
         if end not in at:
             missing[phase] = "the way was not finished"
             continue
-        tangential, normal, force, against = friction(run.samples[at[end] - 1], sign, None if block else middle)
+        field = finger.field(at[end])
+        tangential, normal, against, sliding = friction(field, sign)
         ratio = tangential / normal if normal > 0 else 0.0
-        judge("slip", max(abs(ratio / mu - 1), 1 - against), float(gates["slip"]))
+        judge("slip", np.max([abs(ratio / mu - 1), 1 - against]), float(gates["slip"]))
+        judge("state", finger.misjudged(at[end], field, field.normal[:, 2] > 0), float(gates["state"]))
         stick = sticking(run, at[begin], at[end], ~finger.bonded)
-        judge("stick", stick, float(gates["stick"]), bound="min")
+        judge("stick", stick, float(gates["stick"]), "min")
         levels.append(
             {"phase": phase, "friction_ratio": ratio, "friction_against": against, "normal_force_n": normal}
-            | {"force_n": force.tolist(), "stick": stick, "joint_q": frames["joint_q"][at[end]].tolist()}
+            | {"force_n": field.contact[:3].tolist(), "stick": stick, "joint_q": frames["joint_q"][at[end]].tolist()}
+            | {"sliding": sliding}
+            | finger.rim(at[end], field)
         )
     for key in GATES:
         if key not in results:

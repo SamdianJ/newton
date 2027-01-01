@@ -8,6 +8,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -86,25 +87,71 @@ class TestMonolithicTactileFinger(unittest.TestCase):
 
         bonded = scenes.pad_mesh(self.recipe["pad"]).bonded
         for expected, edits in (
-            ({"reaction", "elastic", "drive"}, {"wrench": at((20, 2), 0.01)}),  # one frame per step
-            ({"reaction"}, {"contact_force": at((20, np.flatnonzero(~bonded)[0], 2), 0.01)}),
-            ({"reaction", "elastic"}, {"contact_force": at((20, np.flatnonzero(bonded)[0], 2), 0.01)}),
+            ({"readout", "drive"}, {"wrench": at((20, 2), 0.01)}),  # one frame per step
+            ({"readout"}, {"contact_force": at((20, np.flatnonzero(~bonded)[0], 2), 1e-4)}),
+            ({"readout", "elastic"}, {"contact_force": at((20, np.flatnonzero(bonded)[0], 2), 0.01)}),
             ({"reaction", "elastic"}, {"xd_before": at((20, slice(None), 0), 0.05)}),
-            ({"elastic"}, {"x": at((20, ~bonded, 2), 2e-7)}),
+            ({"elastic", "geometry"}, {"x": at((20, ~bonded, 2), 2e-7)}),
             ({"drive"}, {"joint_q": at((20, 2), 1e-4)}),
             ({"drive"}, {"joint_q": at((20, 0), 1e-6)}),
             ({"drive"}, {"joint_qd_before": at((20, 1), 1e-3)}),
-            ({"bond"}, {"body_q": at((20, 2, 0), 1e-6)}),
+            ({"bond", "readout", "geometry"}, {"body_q": at((20, 2, 0), 1e-6)}),
         ):
             with self.subTest(expected=expected, edited=list(edits)):
                 self.assertEqual(self.judged(self.load(**edits)), expected)
+        for expected, name, size in (
+            ({"readout", "reaction"}, "field_force", 0.01),
+            ({"readout", "reaction"}, "field_moment", 1e-4),
+            ({"readout", "reaction", "elastic"}, "field_bond_force", 0.1),
+            ({"readout", "reaction", "elastic"}, "field_bond_moment", 1e-4),
+        ):
+            run = self.load()
+            run.samples[19][name][1] += size
+            with self.subTest(field=name):
+                self.assertEqual(self.judged(run), expected)
+        run = self.load()
+        run.samples[19]["field_normal_traction"][0] *= 1.01
+        self.assertEqual(self.judged(run), {"readout"})
+        # The forces do not show these.
+        run = self.load()
+        share = run.samples[19]["field_normal_traction"] * 0.1
+        run.samples[19]["field_normal_traction"] -= share
+        run.samples[19]["field_shear_traction"] += share
+        self.assertEqual(self.judged(run), {"readout"})
+        for name, edit in (
+            ("position", lambda v: v + 1e-6),
+            ("displacement", lambda v: v * 1.01),
+            ("normal", lambda v: -v),
+            ("corners", lambda v: v[:, [0, 2, 1]]),
+            ("corners", lambda v: v[:, [1, 2, 0]]),
+        ):
+            run = self.load()
+            run.samples[19][f"field_{name}"] = edit(run.samples[19][f"field_{name}"])
+            with self.subTest(field=name):
+                self.assertEqual(self.judged(run), {"geometry"})
+        run = self.load()
+        run.samples[19]["field_area"] *= 2.0
+        for name in ("normal", "shear"):
+            run.samples[19][f"field_{name}_traction"] *= 0.5
+        self.assertEqual(self.judged(run), {"geometry"})
+        for end, state in ((9, F.STICKS), (15, F.SLIDES), (25, F.SLIDES)):  # the hold and the two ways
+            run = self.load()
+            self.assertEqual(set(run.samples[end]["field_contact_state"]), {state})
+            run.samples[end]["field_contact_state"][:] = F.STICKS + F.SLIDES - state
+            with self.subTest(end=end):
+                self.assertEqual(self.judged(run), {"state"})
         # Less friction, friction along the motion, and friction turned by 30 degrees without a change of size.
         turned = np.array([[np.cos(np.pi / 6), 0.5, 0.0], [-0.5, np.cos(np.pi / 6), 0.0], [0.0, 0.0, 1.0]])
         for end in (15, 25):  # contact records start with step 1
             for edit in (lambda f: f * [0.98, 0.98, 1.0], lambda f: f * [-1.0, 1.0, 1.0], lambda f: f @ turned):
                 run = self.load()
-                run.samples[end]["force"] = edit(run.samples[end]["force"])
+                sample, turn = run.samples[end], F.rotation(run.frames["body_q"][end + 1][2][3:])
+                before = sample["field_shear_traction"].astype(float)
+                after = edit(before @ turn.T) @ turn
+                sample["field_shear_traction"] = after
                 with self.subTest(end=end):
+                    self.assertEqual(self.judged(run), {"readout", "slip"})
+                    sample["field_captured"] += sample["field_area"][:, None] * (after - before) @ turn.T
                     self.assertEqual(self.judged(run), {"slip"})
         self.assertEqual(self.judged(self.load(), min_det_f=0.99), {"min_det_f"})
         run = self.load()
@@ -118,6 +165,72 @@ class TestMonolithicTactileFinger(unittest.TestCase):
         run = self.load()
         run.steps[3]["publication_status"] = "STOPPED_ACCEPTED"
         self.assertEqual(self.judged(run), {"stopped"})
+
+    def test_a_field_without_a_number_fails(self):
+        """The binding refuses such a record; the gates do not pass it either."""
+        for name in ("force", "moment", "bond_force", "bond_moment", "position", "displacement", "normal", "area"):
+            run = self.load()
+            run.samples[25][f"field_{name}"] = np.full_like(run.samples[25][f"field_{name}"], np.nan)
+            with self.subTest(field=name), np.errstate(invalid="ignore"):
+                self.assertTrue(self.judged(run) & {"readout", "geometry"})
+
+    def test_surface_of_the_pad(self):
+        built = scenes.pad_mesh(self.recipe["pad"])
+        faces, x = F.surface_faces(built.tets), built.points
+        outward = np.cross(x[faces[:, 1]] - x[faces[:, 0]], x[faces[:, 2]] - x[faces[:, 0]])
+        size = 0.0144**2 * 2 + 4 * 0.0144 * self.recipe["pad"]["thickness_m"]
+        self.assertAlmostEqual(np.linalg.norm(outward, axis=1).sum() / 2, size, places=12)
+        self.assertTrue(((x[faces].mean(1) - x.mean(0)) * outward).sum(1).min() > 0)
+
+    def test_rim_of_the_pad_is_told_apart(self):
+        run = self.load()
+        finger, k = F.Finger(run, C.Gel(run.topology, False), self.spec), len(run.samples)
+        rest, sample = run.topology["rest_positions"], run.samples[-1]
+        half = np.abs(rest[:, :2]).max(0)
+        for axis in range(2):
+            for column, sign in ((axis, 1), (axis + 2, -1)):
+                np.testing.assert_array_equal(finger.walls[:, column], np.isclose(sign * rest[:, axis], half[axis]))
+        field, corners = finger.field(k), sample["field_corners"]
+        size = np.linalg.norm(field.normal, axis=1)
+        found = finger.rim(k, field)
+        self.assertEqual((found["side_points"], found["side_share"]), (0, 0.0))
+        levels = C.evaluate_run(run, self.gates, None)[1]
+        self.assertEqual({key: levels[-1][key] for key in found}, found)
+        # One point on a wall, and one vertex that belongs to a wall.
+        wall = np.flatnonzero(finger.walls[:, 0])[:3]
+        finger.walls[:] = False
+        self.assertEqual(finger.rim(k, field)["rim_share"], 0.0)
+        finger.walls[wall, 0] = True
+        sample["field_corners"] = np.where(corners == wall[0], corners.max(), corners)
+        sample["field_corners"][3] = wall
+        near = np.isin(sample["field_corners"], wall).any(1)
+        found = finger.rim(k, field)
+        self.assertEqual(found["side_points"], 1)
+        self.assertAlmostEqual(found["side_share"], size[3] / size.sum(), places=12)
+        self.assertAlmostEqual(found["rim_share"], size[near].sum() / size.sum(), places=12)
+        points = (
+            sample["field_position"] @ F.rotation(run.frames["body_q"][-1][2][3:]).T + run.frames["body_q"][-1][2][:3]
+        )
+        at = [
+            int(np.argmin(np.linalg.norm(sample["point"] - points[j], axis=1))) for j in (3, np.flatnonzero(~near)[0])
+        ]
+        sample["gap"][at[0]] = -3e-4
+        self.assertLess(finger.rim(k, field)["penetration_inside"], 0.05)
+        sample["gap"][at[1]] = -3e-4
+        self.assertAlmostEqual(finger.rim(k, field)["penetration_inside"], 3e-4 / finger.thickness, places=6)
+
+    def test_a_phase_without_contact_fails(self):
+        """A pad that touches nothing at the end of the hold fails; the report on its rim does not stop the judge."""
+        run = self.load()
+        sample, count = run.samples[9], len(run.samples[9]["gap"])
+        triangles = len(sample["field_area"])
+        for name, value in sample.items():
+            if np.ndim(value) and len(value) == (triangles if name.startswith("field_") else count):
+                sample[name] = value[:0]
+        self.assertIn("state", self.judged(run))
+        levels = C.evaluate_run(run, self.gates, None)[1]
+        hold = next(level for level in levels if level.get("phase") == "hold")
+        self.assertEqual((hold["rim_share"], hold["side_points"], hold["penetration_inside"]), (0.0, 0, 0.0))
 
     def test_sticking_is_the_way_the_face_does_not_follow(self):
         run, free = self.load(), np.array([True, True, True, False])
@@ -139,23 +252,25 @@ class TestMonolithicTactileFinger(unittest.TestCase):
 
     def test_friction_against_the_drag(self):
         """On a bar every sample is judged across its own normal, on a block along the drag."""
-        angle, load, radius = np.radians([-20.0, 5.0, 31.0]), np.array([2.0, 1.0, 1.5]), 0.004
+        angle, load = np.radians([-20.0, 5.0, 31.0]), np.array([2.0, 1.0, 1.5])[:, None]
         normal = np.stack([np.sin(angle), 0 * angle, np.cos(angle)], 1)
         ahead = np.stack([np.cos(angle), 0 * angle, -np.sin(angle)], 1)
-        point = radius * normal - [0.0, 0.0, radius]
         for turn in (0.0, 0.3):
             way = np.cos(turn) * ahead + [0.0, np.sin(turn), 0.0]
             for signs, expected in (((-1, -1, -1), 1.0), ((-1, -1, 1), 1.5 / 4.5), ((1, 1, 1), -1.0)):
-                force = load[:, None] * (normal + 0.5 * np.array(signs)[:, None] * way)
-                sample = {"normal_force": load, "force": force, "point": point}
+                force = 0.5 * load * np.array(signs)[:, None] * way
+                # The link above a loose pad does not count.
+                field = SimpleNamespace(
+                    normal=np.r_[load * normal, [[0.0, 0.0, -9.0]]],
+                    friction=np.r_[force, [[5.0, 0.0, 0.0]]],
+                    state=np.array([2, 1, 2, 2]),
+                )
                 for sign in (1.0, -1.0):
                     with self.subTest(turn=turn, signs=signs, sign=sign):
-                        tangential, total, _, against = F.friction(sample, sign, radius)
+                        tangential, total, against, sliding = F.friction(field, sign)
+                        self.assertAlmostEqual(sliding, 3.5 / 4.5, places=12)
                         self.assertAlmostEqual(tangential / total, 0.5, places=12)
                         self.assertAlmostEqual(against, sign * expected * np.cos(turn), places=9)
-        load = load[:2]
-        flat = {"normal_force": load, "force": load[:, None] * np.array([[-0.5, 0.0, 1.0], [0.5, 0.0, 1.0]])}
-        self.assertAlmostEqual(F.friction(flat, 1.0)[3], 1 / 3, places=12)  # a third of it is left over
 
     def test_samples_lie_on_the_pressed_face(self):
         for name in ("on", "off"):
@@ -164,6 +279,13 @@ class TestMonolithicTactileFinger(unittest.TestCase):
             self.assertGreater(len(sample["point"]), 0)
             np.testing.assert_allclose(sample["point"][:, 2], sample["gap"], atol=1e-8)
             np.testing.assert_array_less(np.abs(sample["point"][:, :2]).max(0), np.abs(x[:, :2]).max(0))
+            # The same points in the surface field: in the frame of the link, or of the world for a loose pad, which the
+            # link touches as well.
+            self.assertEqual(sample["field_body"], 2 if name == "on" else -1)
+            pose = run.frames["body_q"][-1][2] if name == "on" else np.array([0, 0, 0, 0, 0, 0, 1.0])
+            points = pose[:3] + sample["field_position"] @ F.rotation(pose[3:]).T
+            points = points[points[:, 2] < 1e-3]
+            np.testing.assert_allclose(points, sample["point"], atol=1e-8)
 
     def test_elastic_balance_allows_what_the_bond_moved(self):
         """No move of the bonded vertices by up to the reported size changes their elastic wrench by more than the
@@ -260,6 +382,9 @@ class TestMonolithicTactileFinger(unittest.TestCase):
         def nonfinite(run):
             run.frames["wrench"][5, 0] = np.nan
 
+        def unread(run):
+            run.samples[4]["field_moment"][1] = np.nan
+
         def precision(run):
             run.frames["x"] = run.frames["x"].astype(float)
 
@@ -271,7 +396,8 @@ class TestMonolithicTactileFinger(unittest.TestCase):
             (load, "another load"),
             (start, "does not start at rest at its Model position"),
             (shape, "the pad does not start at rest"),
-            (nonfinite, "non-finite"),
+            (nonfinite, "a frame has a non-finite value"),
+            (unread, "step 5 has a non-finite field_moment"),
             (precision, "float64 positions"),
         ):
             with self.subTest(edit=edit.__name__):

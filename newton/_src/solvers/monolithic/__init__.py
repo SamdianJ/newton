@@ -18,9 +18,11 @@ if TYPE_CHECKING:
     from .smooth_sdf import SmoothSDFSet
     from .smooth_sdf_builder import build_smooth_sdf
     from .solver_monolithic import SolverMonolithic
+    from .surface_field import MonolithicSurfaceField
 
 __all__ = [
     "MonolithicContactForces",
+    "MonolithicSurfaceField",
     "SmoothSDFSet",
     "SolverMonolithic",
     "build_smooth_sdf",
@@ -30,6 +32,7 @@ __all__ = [
 
 _LAZY_IMPORTS = {
     "MonolithicContactForces": ".contact_forces",
+    "MonolithicSurfaceField": ".surface_field",
     "SolverMonolithic": ".solver_monolithic",
     "SmoothSDFSet": ".smooth_sdf",
     "build_smooth_sdf": ".smooth_sdf_builder",
