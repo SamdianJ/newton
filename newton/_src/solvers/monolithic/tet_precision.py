@@ -270,8 +270,12 @@ class TetObjective:
         allow_cloth=False,
         element_tet=None,
         volume_average=False,
+        bonded=None,
     ):
         """``volume_average`` lets the bulk modulus act on volume changes averaged per vertex (``tet_volume``).
+
+        ``bonded`` particles follow an articulation link (``tet_attachment``): they have no row here, and
+        ``bonded_residual``, ``bonded_absolute`` and ``bonded_energy`` (inertia, then external) hold their terms.
 
         ``element_tet`` (tet number of each element) enables the per-tet min det F of several tets.
 
@@ -291,7 +295,9 @@ class TetObjective:
         ).astype(np.int32)
         mapping = np.full(model.particle_count, -1, dtype=np.int32)
         mapping[ids] = np.arange(len(ids))
-        validate_tet_scope(model, dynamic_particle_ids=ids, particle_to_dynamic=mapping, allow_cloth=allow_cloth)
+        validate_tet_scope(
+            model, dynamic_particle_ids=ids, particle_to_dynamic=mapping, allow_cloth=allow_cloth, bonded=bonded
+        )
         if 4 * model.tet_count >= 2**31:
             raise ValueError("Tet residual contribution capacity exceeds int32")
         self.model = model
@@ -304,9 +310,6 @@ class TetObjective:
         )
         self.ids = wp.array(ids, dtype=int, device=model.device)
         self.mapping = wp.array(mapping, dtype=int, device=model.device)
-        self.volume = VolumeAverage(self.physics, self.mapping, dtype=dtype) if volume_average else None
-        # With averages the element kernels keep only the rest of the energy.
-        self._materials = self.physics.materials if self.volume is None else self.volume.materials
         self._residual_offsets, self._residual_slots = _row_gather_map(
             mapping[self.physics.indices.numpy().ravel()], len(ids), model.device
         )
@@ -314,6 +317,23 @@ class TetObjective:
         self._absolute_terms = wp.zeros(4 * model.tet_count, dtype=self.vector, device=model.device)
         self.residual = wp.zeros(len(ids), dtype=self.vector, device=model.device)
         self.absolute = wp.zeros(len(ids), dtype=self.vector, device=model.device)
+        self.collect = self.mapping
+        """Nonnegative for every vertex whose forces are used: free vertices, then bonded ones."""
+        self.bonded_ids = None
+        if bonded is not None:
+            count = len(bonded)
+            collect = mapping.copy()
+            collect[bonded] = len(ids) + np.arange(count)
+            self.collect = wp.array(collect, dtype=int, device=model.device)
+            self.bonded_ids = wp.array(bonded, dtype=int, device=model.device)
+            corners = collect[self.physics.indices.numpy().ravel()] - len(ids)
+            self._bonded_offsets, self._bonded_slots = _row_gather_map(np.maximum(corners, -1), count, model.device)
+            self.bonded_residual = wp.zeros(count, dtype=self.vector, device=model.device)
+            self.bonded_absolute = wp.zeros(count, dtype=self.vector, device=model.device)
+            self.bonded_energy = wp.zeros(2 * count, dtype=self.dtype, device=model.device)
+        self.volume = VolumeAverage(self.physics, self.collect, dtype=dtype) if volume_average else None
+        # With averages the element kernels keep only the rest of the energy.
+        self._materials = self.physics.materials if self.volume is None else self.volume.materials
         self.parts = wp.zeros(3, dtype=self.dtype, device=model.device)
         # Per-particle (inertia, external) and per-element (inertia, elastic)
         # energies reduce in a fixed order rather than by atomic accumulation.
@@ -425,34 +445,39 @@ class TetObjective:
                 vn,
                 forces,
                 physics.indices,
-                self.mapping,
+                self.collect,
                 xn if fixed_target is None else fixed_target,
                 int(fixed_target is not None),
                 self.flags,
             ],
             device=self.model.device,
         )
-        wp.launch(
-            _particles,
-            self.ids.size,
-            [
-                displacement,
-                vn,
-                forces,
-                gravity,
-                physics.worlds,
-                self.ids,
-                physics.mass,
-                physics.row_mass,
-                physics.mass_mode == "consistent",
-                self.dtype(dt) if dt_buffer is None else dt_buffer,
-                self.residual,
-                self.absolute,
-                self._particle_parts,
-                self.flags,
-            ],
-            device=self.model.device,
-        )
+        particles = [(self.ids, self.residual, self.absolute, self._particle_parts)]
+        if self.bonded_ids is not None:
+            parts = self.bonded_energy.reshape((2, -1))
+            particles.append((self.bonded_ids, self.bonded_residual, self.bonded_absolute, parts))
+        for ids, residual, absolute, parts in particles:
+            wp.launch(
+                _particles,
+                ids.size,
+                [
+                    displacement,
+                    vn,
+                    forces,
+                    gravity,
+                    physics.worlds,
+                    ids,
+                    physics.mass,
+                    physics.row_mass,
+                    physics.mass_mode == "consistent",
+                    self.dtype(dt) if dt_buffer is None else dt_buffer,
+                    residual,
+                    absolute,
+                    parts,
+                    self.flags,
+                ],
+                device=self.model.device,
+            )
         if not self._element_runs:
             wp.launch(
                 _elements,
@@ -464,7 +489,7 @@ class TetObjective:
                     physics.indices,
                     physics.poses,
                     self._materials,
-                    self.mapping,
+                    self.collect,
                     physics.coefficients,
                     int(physics.material_model == "smith_log_stabilized"),
                     physics.mass_mode == "consistent",
@@ -491,7 +516,7 @@ class TetObjective:
                         indices,
                         poses,
                         materials,
-                        self.mapping,
+                        self.collect,
                         coefficients,
                         int(physics.material_model == "smith_log_stabilized"),
                         physics.mass_mode == "consistent",
@@ -521,6 +546,18 @@ class TetObjective:
             [self._residual_offsets, self._residual_slots, self._absolute_terms, self.absolute],
             device=self.model.device,
         )
+        if self.bonded_ids is not None:
+            for terms, out in (
+                (self._residual_terms, self.bonded_residual),
+                (self._absolute_terms, self.bonded_absolute),
+            ):
+                wp.launch(
+                    _accumulate_rows,
+                    out.size,
+                    [self._bonded_offsets, self._bonded_slots, terms, out],
+                    device=self.model.device,
+                )
+            wp.launch(_finite, self.bonded_residual.size, [self.bonded_residual, self.flags], device=self.model.device)
         wp.utils.array_sum(self._particle_parts, out=self._particle_sums, axis=1)
         wp.utils.array_sum(self._element_parts, out=self._element_sums, axis=1)
         wp.launch(_combine_parts, 1, [self._particle_sums, self._element_sums, self.parts], device=self.model.device)

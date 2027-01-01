@@ -441,15 +441,18 @@ class _MonolithicProblem:
     def projection_changes_tangent(self):
         """Whether projecting the contact tangent (removing negative local contact curvature) changes this
         evaluation's search tangent: the shape contact pool records signed curvature weights and turning-frame
-        blocks, the cable contact pool the second-order blocks of its pair distances. Exact shell tangents are
-        projected with it and are not inspected: without bending stress and compression the projection leaves them as
-        they were, and a projected round repeats the failed one."""
+        blocks, the cable contact pool the second-order blocks of its pair distances. Projecting also drops the
+        second-order term of bonded tet vertices. Exact shell tangents are projected with it and are not inspected:
+        without bending stress and compression the projection leaves them as they were, and a projected round repeats
+        the failed one."""
         contact = getattr(self.solver, "_contact", None)
         cable = getattr(self.solver, "_cable_contact", None)
+        attachment = getattr(self.solver, "_attachment", None)
         return (
             self._exact_shells
             or (contact is not None and contact.has_negative_curvature())
             or (cable is not None and cable.has_negative_curvature())
+            or (attachment is not None and attachment.has_curvature())
         )
 
     @property
@@ -506,14 +509,14 @@ class _MonolithicProblem:
         solver, criterion = self.solver, self.solver._criterion
         native = solver._numpy_dtype
         self.coordinates()
-        mimic = solver._mimic
+        rows = solver._absolute_rows
         criterion.round(
             solver._linear.k_global_scalar_bsr,
             solver._coordinates,
             solver._complete_a,
             solver._linear._material_operator,
-            rows=None if mimic is None else mimic.groups,
-            absolute=None if mimic is None else solver._linear.k_global_scalar_absolute,
+            rows=rows,
+            absolute=None if rows is None else solver._linear.k_global_scalar_absolute,
         )
         # The assessment is read with the step's pending checks (the assembly's value checks before it).
         packet = iteration_device.assessment(solver, residual, reference, solver._checks)
@@ -644,6 +647,8 @@ class _MonolithicProblem:
         def execute():
             for producer in self._active:
                 producer.candidate(solver, solver._accepted, solver._trial, solver._delta, alpha, dt)
+            if solver._attachment is not None:
+                solver._attachment.place(solver, solver._trial)
 
         buffers = [
             *self._buffers(solver._accepted, solver._trial),

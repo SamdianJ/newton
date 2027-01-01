@@ -415,8 +415,10 @@ class ActorTable:
     """Tet number ``k`` of each Model tetrahedron. Not part of :meth:`layout_payload` or ``identity``."""
 
     @classmethod
-    def from_model(cls, model, *, actor_order=None, materials=None, floating_drive_joints=()):
-        """Classify mechanical trees and independently owned rigid/material actors."""
+    def from_model(cls, model, *, actor_order=None, materials=None, floating_drive_joints=(), bonded=()):
+        """Classify mechanical trees and independently owned rigid/material actors.
+
+        ``bonded`` tet particles follow a link (``tet_attachment``) and get no DoFs."""
         types, qs, vs, ts = _joint_layout(model)
         starts, ends = model.articulation_start.numpy(), model.articulation_end.numpy()
         parents, children = model.joint_parent.numpy(), model.joint_child.numpy()
@@ -533,7 +535,7 @@ class ActorTable:
                     face_tet[face] = k
                 for row in rows:
                     element_tet[row] = k
-                tet_dynamic = dynamic[np.isin(dynamic, ids)]
+                tet_dynamic = dynamic[np.isin(dynamic, ids) & ~np.isin(dynamic, bonded)]
                 actors.append(
                     Actor(
                         "tet",

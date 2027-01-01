@@ -772,6 +772,15 @@ class TetProducer(_Producer):
             ),
         )
         self.owners = (solver._tet, solver._tet.physics, solver._tet_assembly)
+        self.attachment = attachment = solver._attachment
+        if attachment is not None:
+            # Bonded vertices start from their links' predicted poses.
+            self.begin_rank = 3
+            self.energies += ((solver._tet, "bonded_energy", None),)
+            self.energy_fields = (*self.energy_fields, "bonded_energy")
+            self.owners += (attachment, attachment.wrenches, attachment.stiffness)
+            if attachment.volume is not None:
+                self.owners += (attachment.volume, attachment.volume.sums)
         if solver._tet.volume is not None:
             self.owners += (solver._tet.volume, solver._tet_assembly.volume_operator)
 
@@ -795,6 +804,8 @@ class TetProducer(_Producer):
                 ],
                 device=solver.model.device,
             )
+            if self.attachment is not None:
+                self.attachment.predict(solver, accepted, relative=False)
             return
         wp.launch(
             kernels.particle_predict,
@@ -813,7 +824,9 @@ class TetProducer(_Producer):
             device=solver.model.device,
         )
 
-        if self.rejected_seeds is not None:
+        if self.attachment is not None:
+            self.attachment.predict(solver, accepted, relative=True, rejected=self.rejected_seeds)
+        elif self.rejected_seeds is not None:
             self.rejected_seeds.zero_()
             dx = solver._displacement(accepted)
             model = solver.model
@@ -886,12 +899,17 @@ class TetProducer(_Producer):
             [scalar_view(tet.residual), solver._layout.x_scalar_offset, residual],
             device=solver.model.device,
         )
+        if self.attachment is not None:
+            # The articulation has written its rows and link poses for this state.
+            self.attachment.evaluate(solver, residual)
 
     def magnitude(self, solver, out):
         absolute = scalar_view(solver._tet.absolute)
         wp.launch(
             _add_offset, absolute.size, [absolute, solver._layout.x_scalar_offset, out], device=solver.model.device
         )
+        if self.attachment is not None:
+            self.attachment.magnitude(solver, out)
 
     def coordinates(self, solver, state, out):
         # Tet terms read the exact step displacement, so its rounding, not that
@@ -928,13 +946,18 @@ class TetProducer(_Producer):
             workspace=solver._tet_assembly,
             scatter=scatter,
             frozen_gravity=solver._frozen_gravity,
+            moving_particles=solver._tet.collect,
         )
+        if self.attachment is not None:
+            self.attachment.assemble(solver, assembly.global_scalar_triplets.values)
 
     def domain(self, solver, accepted, candidate, flags):
         """Tet evaluation already reports the candidate determinant guard."""
 
     def publish(self, solver, state):
         """Particle velocity is formed with its candidate displacement."""
+        if self.attachment is not None:
+            self.attachment.publish(solver, state)
 
     def difference(self, solver, accepted, trial, out):
         wp.launch(

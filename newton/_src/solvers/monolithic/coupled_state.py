@@ -8,7 +8,7 @@ import warp as wp
 
 from ...sim import Model
 from . import state_checks
-from .articulation_state import ArticulationState
+from .articulation_state import SYMMETRIC_ENTRIES, ArticulationState
 from .material_inputs import _cable_geometry, _rounding_tilt
 
 
@@ -32,8 +32,10 @@ class CoupledState(ArticulationState):
         mimic=None,
         connections=None,
         prescribed=None,
+        attachment=None,
     ):
         self.mimic = mimic
+        self.attachment = attachment
         self.connections = connections
         self.actors = actors
         self.rigid = rigid
@@ -89,6 +91,10 @@ class CoupledState(ArticulationState):
             # No version change: the checkpoint field set (mimic_force present or not) and the configuration digest
             # (which carries the mimic relations) already reject a checkpoint from a different transmission.
             self.schema["mimic_force"] = ((mimic.rows.size,), self.dtype)
+        if attachment is not None:
+            # No version change either: the field and the bonded vertices in the configuration digest separate it.
+            wrench = wp.spatial_vectord if self.dtype == wp.float64 else wp.spatial_vector
+            self.schema["attachment_wrench"] = ((len(attachment.bonds.tets),), wrench)
         self.cloth_contact = cloth_contact
         if cloth_contact:
             self.version = 8
@@ -430,7 +436,13 @@ class CoupledState(ArticulationState):
             or (self.rigid is not None and self.rigid.count)
             or (self.floating is not None and self.floating.count)
         )
-        if self.materials is not None or native or self.mimic is not None or self.connections is not None:
+        if (
+            self.materials is not None
+            or native
+            or self.mimic is not None
+            or self.connections is not None
+            or self.attachment is not None
+        ):
             scratch = self._copy_unchecked(state)
             self._reset(scratch, dt=dt)
             if self.rigid is not None and self.rigid.count:
@@ -462,6 +474,9 @@ class CoupledState(ArticulationState):
             getattr(state, self.namespace).mimic_force.zero_()
         super().reset(state, dt=dt)
         history = getattr(state, self.namespace)
+        if self.attachment is not None:
+            self._settle_attachment(state, dt)
+            history.attachment_wrench.zero_()
         if self.materials is not None:
             history.contact_cable_torque.zero_()
         if self.cloth_contact:
@@ -481,6 +496,70 @@ class CoupledState(ArticulationState):
             "force_valid",
         ):
             getattr(history, name).zero_()
+
+    def _link_motion(self, history):
+        """Host link motion at the last evaluated pose: COM, rotation, and the rates the first step continues."""
+        k = self.kinematics
+        sym = history.link_vsym.numpy().astype(np.float64)
+        matrix = np.empty((len(sym), 3, 3))
+        for index, (i, j) in enumerate(SYMMETRIC_ENTRIES):
+            matrix[:, i, j] = matrix[:, j, i] = sym[:, index]
+        return (
+            k.com.numpy().astype(np.float64),
+            k.rotations.numpy().astype(np.float64),
+            history.link_v_com.numpy().astype(np.float64),
+            history.link_omega.numpy().astype(np.float64),
+            matrix,
+        )
+
+    def _settle_attachment(self, state, dt):
+        """Check the bonded vertices of an initialized state and write their links' exact motion."""
+        k = self.kinematics
+        rates, starts = np.abs(k.gather_qd(state).numpy().astype(np.float64)), k.body_dof_starts.numpy()
+        offsets, counts = k.jac_offsets.numpy(), k.body_dof_counts.numpy()
+        speeds = []
+        for jacobian in (k.jt, k.jw):
+            columns = np.linalg.norm(jacobian.numpy().reshape(-1, 3).astype(np.float64), axis=1)
+            speeds.append(
+                np.array(
+                    [
+                        columns[offset : offset + n] @ rates[start : start + n]
+                        for offset, start, n in zip(offsets[: k.bodies], starts[: k.bodies], counts, strict=False)
+                    ]
+                )
+            )
+        position, velocity = state.particle_q.numpy(), state.particle_qd.numpy()
+        self.attachment.settle_initial(
+            self._link_motion(getattr(state, self.namespace)), speeds, position, velocity, float(dt)
+        )
+        state.particle_q.assign(position)
+        state.particle_qd.assign(velocity)
+
+    def place_attachment(self, state, dt):
+        """Write the bonded tets of any state of this Model rigidly placed on their links' poses and rates."""
+        k = self.kinematics
+        dt = k.timestep(dt)
+        scratch = self.model.state()
+        self._copy_coordinates(scratch, state)
+        k.check_unit_quaternions(scratch.joint_q.numpy(), tolerance=1.0e-5)
+        history = Model.AttributeNamespace(self.namespace)
+        for name, (shape, dtype) in self.schema.items():
+            setattr(history, name, wp.zeros(shape, dtype=dtype, device=self.device))
+        setattr(scratch, self.namespace, history)
+        if self.mimic is not None:
+            self.mimic.check_state(scratch)
+            self.mimic.expand(scratch)
+        self._initialize_roots(scratch)
+        k.evaluate_state(scratch)
+        self._initial_rates(history, k.gather_qd(scratch), dt)
+        ids, x, v = self.attachment.placed(self._link_motion(history))
+        if not np.isfinite(x).all() or not np.isfinite(v).all():
+            raise ValueError("place_attached_tets requires finite joint coordinates and rates with dt * |omega| < 1")
+        for name, values in (("particle_q", x), ("particle_qd", v)):
+            array = getattr(state, name)
+            current = array.numpy()
+            current[ids] = values
+            array.assign(current)
 
     @property
     def precision_bits(self):

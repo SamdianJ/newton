@@ -100,9 +100,18 @@ def build_tet_triplet_pattern(
 
 
 def create_tet_assembly_workspace(
-    pattern: TetTripletPattern, *, tet_count: int, device: wp.DeviceLike, dtype, physics=None, volume_operator=None
+    pattern: TetTripletPattern,
+    *,
+    tet_count: int,
+    device: wp.DeviceLike,
+    dtype,
+    physics=None,
+    volume_operator=None,
+    keep_blocks=False,
 ) -> TetAssemblyWorkspace:
-    """Upload the fixed slot map and allocate reusable evaluation diagnostics in ``dtype``."""
+    """Upload the fixed slot map and allocate reusable evaluation diagnostics in ``dtype``.
+
+    ``keep_blocks`` keeps every element's projected 12x12 block in ``smith_nodal`` after an assembly."""
     if pattern.elastic_block_slots.shape != (tet_count, 16):
         raise ValueError("tet_count disagrees with elastic slot map")
     if dtype not in (wp.float32, wp.float64):
@@ -115,7 +124,9 @@ def create_tet_assembly_workspace(
         and physics is not None
         and physics.material_model == "smith_log_stabilized"
     )
-    staged = cooperative or volume_operator is not None
+    if keep_blocks and (physics is None or physics.material_model != "smith_log_stabilized"):
+        raise ValueError("Element blocks are kept for the smith_log_stabilized material only")
+    staged = cooperative or volume_operator is not None or keep_blocks
     nodal, stress = (mat1212d, wp.mat33d) if dtype == wp.float64 else (mat1212, wp.mat33)
     return TetAssemblyWorkspace(
         wp.array(pattern.elastic_block_slots, dtype=int, device=device),
@@ -249,23 +260,23 @@ def _write_elastic_pair(
 
 @wp.kernel(enable_backward=False)
 def _prepare_smith_elements(
-    guard: float,
-    positions: wp.array[wp.vec3],
+    guard: Any,
+    positions: wp.array[Any],
     indices: wp.array2d[int],
     poses: wp.array[wp.mat33],
     materials: wp.array2d[float],
-    energy: wp.array[float],
-    min_det: wp.array[float],
+    energy: wp.array[Any],
+    min_det: wp.array[Any],
     flags: wp.array[int],
-    nodal: wp.array[mat1212],
-    stresses: wp.array[wp.mat33],
+    nodal: wp.array[Any],
+    stresses: wp.array[Any],
     valid: wp.array[int],
 ):
     tet = wp.tid()
     ok, stress, raw = _elastic_state(tet, 1, guard, positions, indices, poses, materials, energy, min_det, flags, True)
     valid[tet] = int(ok)
     if ok:
-        nodal[tet] = _nodal_hessian(raw, poses[tet])
+        nodal[tet] = _nodal_hessian(raw, wp.matrix(poses[tet], shape=(3, 3), dtype=type(guard)))
         stresses[tet] = stress
 
 
@@ -436,7 +447,7 @@ def _prepare_evaluation(model, args):
             args["particle_qd_n"],
             args["frozen_particle_f"],
             physics.indices if physics is not None else model.tet_indices,
-            args["particle_to_dynamic"],
+            args["particle_to_dynamic"] if args.get("moving_particles") is None else args["moving_particles"],
             args["particle_q_n"] if args.get("fixed_target") is None else args["fixed_target"],
             int(args.get("fixed_target") is not None),
             workspace.failure_flags,
@@ -513,6 +524,7 @@ def assemble_tet_residual_tangent(
     dt_buffer=None,
     inv_dt_sq_buffer=None,
     fixed_target: wp.array[Any] | None = None,
+    moving_particles: wp.array[int] | None = None,
 ) -> None:
     """Write exact residual and identical projected/inertial owner and global blocks.
 
@@ -520,7 +532,8 @@ def assemble_tet_residual_tangent(
     precision, in which every element quantity is evaluated. Fixed nodes
     (``particle_to_dynamic`` -1) must hold their step-start position at rest;
     with ``fixed_target`` (one position per particle) they must instead sit on
-    their target, with any step-start velocity.
+    their target, with any step-start velocity. ``moving_particles`` (nonnegative) names the particles that are
+    not fixed when some of them own no row (``tet_attachment``); by default these are the rows' particles.
     """
     scalar = wp.float64 if candidate_particle_q.dtype == wp.vec3d else wp.float32
     matrix = wp.mat33d if scalar == wp.float64 else wp.mat33
@@ -660,10 +673,18 @@ def assemble_tet_residual_tangent(
 
 def _declare_overloads():
     """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
-    for dtype, vector, matrix in ((wp.float32, wp.vec3f, wp.mat33f), (wp.float64, wp.vec3d, wp.mat33d)):
+    for dtype, vector, matrix, nodal in (
+        (wp.float32, wp.vec3f, wp.mat33f, mat1212),
+        (wp.float64, wp.vec3d, wp.mat33d, mat1212d),
+    ):
         scalars = wp.array[dtype]
         vectors = wp.array[vector]
         matrices = wp.array[matrix]
+        wp.overload(
+            _prepare_smith_elements,
+            {"guard": dtype, "positions": vectors, "energy": scalars, "min_det": scalars}
+            | {"nodal": wp.array[nodal], "stresses": matrices},
+        )
         # Step parameters (``*_arg``) are host scalars or one-element device arrays, see ``scalar_value``.
         for inv_dt_sq in (dtype, scalars):
             wp.overload(

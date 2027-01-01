@@ -72,6 +72,7 @@ from .tet_assembly import (
     build_tet_triplet_pattern,
     create_tet_assembly_workspace,
 )
+from .tet_attachment import TetAttachment, parse_attachments, refuse_contact, resolve_attachments
 from .tet_contact import TARGET_VERTICES as TET_TARGET_VERTICES
 from .tet_contact import _TetContact
 from .tet_precision import TetObjective
@@ -229,6 +230,16 @@ class SolverMonolithic(SolverBase):
     ``tet_volume_average`` lets the bulk modulus of Smith tets act once per vertex, on the volume-weighted mean of
     the volume changes around it, which keeps nearly incompressible bodies from locking. It is off by default and
     part of the checkpoint identity. A body whose bulk modulus ``lambda + 2 mu / 3`` is negative is refused.
+
+    Experimental ``tet_attachment`` bonds tet vertices to articulation links. It is a list of ``{"body": index,
+    "particles": indices}``; the vertices keep their mass and follow the link rigidly from their place at the Model's
+    joint coordinates, and the tet's forces on them act on the joints. One tet can be bonded to one link; a link can
+    carry several. The mass and inertia of the link in the Model must not include the tet. Bonded tets need
+    ``material_model="smith_log_stabilized"`` and exclude ``tet_contact``, ``cloth_inputs`` and ``cable_inputs``;
+    they cannot collide with shapes yet. A state whose joint coordinates or rates differ from the Model's needs
+    ``place_attached_tets`` first. ``get_attachment_wrenches`` returns the published wrench on each link, and
+    ``Stats.variational["tet_attachment_deviation"]`` the largest distance [m] between where the step moved a bonded
+    vertex and where the published joint coordinates put it (rounding only).
 
     ``box_sample_spacing`` [m] optionally refines box source faces for contact outside
     same-tree pairs. By default these faces use 12 triangles with three samples each.
@@ -434,6 +445,7 @@ class SolverMonolithic(SolverBase):
         cable_contact=None,
         self_collision=None,
         tet_contact=None,
+        tet_attachment=None,
         contact_friction=None,
         angular_friction_velocity_scale=0.1,
     ):
@@ -485,9 +497,22 @@ class SolverMonolithic(SolverBase):
         self._materials = _MaterialInputs(model, cloth_inputs, cable_inputs) if cloth_inputs or cable_inputs else None
         point_rows = constraints.connections(model)
         relations = scalar_relations(model)
+        bonded = parse_attachments(model, tet_attachment)
+        if bonded:
+            for name, used in (
+                ("tet_contact", tet_contact is not None),
+                ("cloth_inputs", bool(cloth_inputs)),
+                ("cable_inputs", bool(cable_inputs)),
+                ("material_model='kim_stable_no_log'", options.material_model != MaterialModel.SMITH_LOG_STABILIZED),
+            ):
+                if used:
+                    raise ValueError(f"tet_attachment does not support {name}")
         self._actors = ActorTable.from_model(
-            model, materials=self._materials, floating_drive_joints=floating_drive_joints
+            model, materials=self._materials, floating_drive_joints=floating_drive_joints, bonded=tuple(bonded)
         )
+        bonds = resolve_attachments(model, self._actors, bonded) if bonded else None
+        if bonds is not None:
+            refuse_contact(model, self._actors, bonds)
         layout = MonolithicLinearLayout.from_actors(self._actors)
         self._layout = layout
         self._articulation_actors = tuple(actor for actor in self._actors.actors if actor.kind == "articulation")
@@ -572,6 +597,7 @@ class SolverMonolithic(SolverBase):
                 allow_cloth=bool(self._materials is not None and self._materials.cloth),
                 element_tet=self._actors.element_tet if len(tet_actors) > 1 else None,
                 volume_average=tet_volume_average,
+                bonded=None if bonds is None else bonds.particles,
             )
             if self._has_tet
             else _AbsentTet(model, self._dtype)
@@ -589,7 +615,7 @@ class SolverMonolithic(SolverBase):
         prescribed = np.zeros(model.particle_count, dtype=bool)
         if self._has_tet:
             members = np.unique(self._tet.physics.indices.numpy())
-            prescribed[members[self._tet.mapping.numpy()[members] < 0]] = True
+            prescribed[members[self._tet.collect.numpy()[members] < 0]] = True
             if self._materials is not None:
                 for obj in (*self._materials.cloth, *self._materials.cable):
                     prescribed[obj["particle_ids"]] = False
@@ -640,7 +666,10 @@ class SolverMonolithic(SolverBase):
             internal_rows, internal_columns = pattern.ax_rows, pattern.ax_columns
             if self._tet.volume is not None:
                 volume_operator = VolumeOperator(
-                    self._tet.volume, first_row=layout.x_scalar_offset, size=layout.scalar_dof_count
+                    self._tet.volume,
+                    first_row=layout.x_scalar_offset,
+                    size=layout.scalar_dof_count,
+                    mapping=self._tet.mapping.numpy(),
                 )
             self._tet_assembly = create_tet_assembly_workspace(
                 pattern,
@@ -649,6 +678,7 @@ class SolverMonolithic(SolverBase):
                 physics=self._tet.physics,
                 dtype=self._dtype,
                 volume_operator=volume_operator,
+                keep_blocks=bonds is not None,
             )
         self._rigid_triplet_offset = sum(len(rows) for rows in global_rows)
         global_rows.append(np.repeat(self._rigid.rows_numpy, 6, axis=1).ravel())
@@ -666,6 +696,26 @@ class SolverMonolithic(SolverBase):
             offset += len(block.triplet_rows)
             global_rows.append(block.triplet_rows)
             global_columns.append(block.triplet_columns)
+        self._attachment = None
+        if bonds is not None:
+            # The offsets come from an FP64 pose of the Model's joint coordinates in every precision.
+            rest = _TreeKinematics(model, actors=self._articulation_actors, dtype=wp.float64, mimic=self._mimic)
+            self._attachment = TetAttachment(
+                model,
+                bonds,
+                self._actors,
+                self._articulation_actors,
+                rest,
+                mapping=self._tet.mapping.numpy(),
+                first_row=layout.x_scalar_offset,
+                mass_mode=mass_mode,
+                dtype=self._dtype,
+                volume_operator=volume_operator,
+                mimic=self._mimic,
+            )
+            self._attachment.triplet_offset = sum(map(len, global_rows))
+            global_rows.append(self._attachment.triplet_rows)
+            global_columns.append(self._attachment.triplet_columns)
         if self._mimic is not None:
             self._mimic.padding = sum(map(len, global_rows))
             global_rows.append(self._mimic.rows_host)
@@ -677,6 +727,7 @@ class SolverMonolithic(SolverBase):
         # Spatial contact over every Model-selected pair; it owns no rows.
         mapping = np.full(model.particle_count, -1, dtype=np.int32)
         dynamic = model.particle_inv_mass.numpy() > 0
+        dynamic[list(bonded)] = False
         mapping[dynamic] = np.arange(np.count_nonzero(dynamic))
         # Per-shape and per-pair friction coefficients (P9f PR2); a disabled resolver changes nothing.
         self._friction = ContactFriction(
@@ -714,6 +765,7 @@ class SolverMonolithic(SolverBase):
             _self_box_spacing=self._self_collision.box_spacing,
             _friction=friction,
             _stiffness=stiffness,
+            _bonded=tuple(bonded),
             **({} if contact_candidate_capacity is None else {"candidate_capacity": contact_candidate_capacity}),
         )
         if not isinstance(self._contact, _PooledContactObjective):
@@ -849,6 +901,8 @@ class SolverMonolithic(SolverBase):
             self._coupled_config["tet_contact"] = self._tet_contact.identity
         if self._self_collision.enabled:
             self._coupled_config["self_collision"] = self._self_collision.identity
+        if self._attachment is not None:
+            self._coupled_config["tet_attachment"] = self._attachment.identity
         if self._mimic is not None:
             self._coupled_config["mimic"] = self._mimic.identity
         if hard_scalars is not None:
@@ -931,6 +985,9 @@ class SolverMonolithic(SolverBase):
         # The input of the last step when it rolled back, else None (see ``step``).
         self._rolled_back_input = None
 
+        merged = [] if self._mimic is None else [self._mimic.groups.numpy()]
+        merged += [] if self._attachment is None else [self._attachment.rows_host]
+        self._absolute_rows = wp.array(np.unique(np.concatenate(merged)), dtype=int, device=device) if merged else None
         # Element tangents applied outside the assembled matrix.
         operators = [] if volume_operator is None else [volume_operator]
         if self._cables:
@@ -960,8 +1017,9 @@ class SolverMonolithic(SolverBase):
             # Preconditioner (c): with cable contact the band factor keeps only template slots.
             cable_contact=self._cable_contact is not None,
             dtype=self._dtype,
-            # Mimic leader rows take their rounding |B| |u| from per-triplet absolute values (P11).
-            absolute_tangent=self._mimic is not None,
+            # Mimic leader rows and the joint rows of bonded tets take their rounding |B| |u| from per-triplet
+            # absolute values: merged entries can cancel (P11).
+            absolute_tangent=self._absolute_rows is not None,
             preconditioner=self._options.preconditioner,
         )
         self._linear._set_fixed_triplet_pattern(
@@ -1206,6 +1264,7 @@ class SolverMonolithic(SolverBase):
             mimic=self._mimic,
             connections=self._connections,
             prescribed=self._tet_prescribed_host | self._cloth_prescribed_host,
+            attachment=self._attachment,
         )
 
     def get_cloth_contact_diagnostics(self, state):
@@ -1399,6 +1458,34 @@ class SolverMonolithic(SolverBase):
         except Exception:
             state.assign(backup)
             raise
+
+    def place_attached_tets(self, state, *, dt):
+        """Move every tet of ``tet_attachment`` rigidly onto its link, in place, with the link's velocity.
+
+        Use it when the joint coordinates or rates differ from the Model's, before ``create_state(source=state)`` or
+        ``reset_state``; ``state`` may be an ordinary ``model.state()``. The tets take their Model shape: any
+        deformation is lost. ``dt`` must be the time step the state is then created or reset with, because the
+        velocities continue a rotation over one step."""
+        if self._attachment is None:
+            raise ValueError("place_attached_tets requires tet_attachment")
+        self._states.place_attachment(state, dt)
+
+    def get_attachment_wrenches(self, state):
+        """Return the published world force [N] and moment [N m] of each bonded tet on its link, about the link's
+        center of mass, with the tet numbers and Model bodies.
+
+        The wrench holds the tet's elastic, inertial, gravity and applied forces on the bonded vertices."""
+        history = self._states.validate(state)
+        bonds = None if self._attachment is None else self._attachment.bonds
+        wrench = np.empty((0, 6), dtype=self._numpy_dtype) if bonds is None else history.attachment_wrench.numpy()
+        return {
+            "tet": () if bonds is None else tuple(bonds.tets.tolist()),
+            "body": () if bonds is None else tuple(bonds.bodies.tolist()),
+            "force": wrench[:, :3].copy(),
+            "moment": wrench[:, 3:].copy(),
+            "generation": int(history.force_generation.numpy()[0]),
+            "valid": bool(history.force_valid.numpy()[0]),
+        }
 
     def save_checkpoint(self, state, path):
         """Atomically save complete NPZ state, appending .npz as in NumPy's path API."""
@@ -2066,6 +2153,8 @@ class SolverMonolithic(SolverBase):
             project_contact=project_contact,
         )
         checks = self._checks
+        if self._attachment is not None:
+            self._attachment.set_projection(project_contact)
         # The assembly flags, counts and triplets are read once before the build (the counts choose it); the built
         # values and the scaling are judged with the next read (the assessment, in the Newton loop).
         with checks.batch():
@@ -2281,6 +2370,14 @@ class SolverMonolithic(SolverBase):
         if self._mimic is not None:
             self._mimic.publish(history.mimic_force)
             arrays.append(history.mimic_force)
+        if self._attachment is not None:
+            self._attachment.publish_wrench(history.attachment_wrench)
+            arrays.append(history.attachment_wrench)
+
+            def deviation(value):
+                self._variational["tet_attachment_deviation"] = float(value[0])
+
+            self._checks.add(self._attachment.deviation, deviation)
         if self._cloths or self._cables:
             # One read of the batch's rows; each sheet gets its read-only part.
             rows = _diagnostic_snapshot(self._cloth_batch.raw) if self._cloths else ()

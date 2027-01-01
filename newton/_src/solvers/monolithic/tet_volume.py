@@ -413,14 +413,20 @@ class VolumeOperator:
 
     cables = ()
 
-    def __init__(self, volume, *, first_row, size):
-        """``first_row`` is the scalar row of the first dynamic particle, ``size`` the order of the global matrix."""
+    def __init__(self, volume, *, first_row, size, mapping=None):
+        """``first_row`` is the scalar row of the first dynamic particle, ``size`` the order of the global matrix.
+
+        ``mapping`` maps particles to dynamic rows; by default it is that of ``volume``, which with bonded particles
+        (``tet_attachment``) also counts these."""
         self.volume, self.first_row, self.size = volume, int(first_row), int(size)
+        self.bond = None
+        """Joint columns of the averages with bonded neighbors (``tet_attachment.BondedVolume``)."""
         self.device, self.dtype = volume.device, volume.dtype
         native = np.float64 if self.dtype == wp.float64 else np.float32
         vector = wp.vec3d if self.dtype == wp.float64 else wp.vec3
-        columns = volume.mapping.numpy()[volume.physics.indices.numpy()]
-        self.dynamic_count = int(volume.mapping.numpy().max(initial=-1)) + 1
+        mapping = volume.mapping.numpy() if mapping is None else mapping
+        columns = mapping[volume.physics.indices.numpy()]
+        self.dynamic_count = int(mapping.max(initial=-1)) + 1
         # Every pair (vertex a, vertex b) of an element contributes b's volume gradient to a's average.
         node = np.repeat(volume.nodes_host, 4, axis=1).ravel().astype(np.int64)
         column = np.tile(columns, (1, 4)).ravel()
@@ -454,6 +460,11 @@ class VolumeOperator:
         self.ones = wp.ones(self.size, dtype=self.dtype, device=self.device)
         self.always = wp.ones(1, dtype=int, device=self.device)
         self.error = wp.zeros(1, dtype=int, device=self.device)
+
+    def bind(self, bond):
+        """Add the joint columns ``bond`` to the products."""
+        self.bond = bond
+        self.rows = np.union1d(self.rows, bond.rows_host)
 
     def prepare(self, xn, x, guard, workspace, scatter):
         """Write the element stresses and Hessians of ``workspace`` (``TetAssemblyWorkspace``) at positions ``x``,
@@ -515,6 +526,7 @@ class VolumeOperator:
             self._column_slots,
             self.values,
             self.products,
+            *(() if self.bond is None else self.bond.buffers()),
         )
 
     def signature(self):
@@ -537,6 +549,8 @@ class VolumeOperator:
             ],
             device=self.device,
         )
+        if self.bond is not None:
+            self.bond.add(x, scale, out, absolute, active, self.products, error, code)
         wp.launch(
             _add_transposed_products,
             self.dynamic_count,
@@ -575,11 +589,19 @@ class VolumeOperator:
         factor = np.zeros((self.volume.node_count, 3 * self.dynamic_count))
         for axis, values in enumerate(self.values.numpy().astype(np.float64).T):
             factor[self.rows_host, 3 * self.columns_host + axis] = values
+        rows = self.first_row + np.arange(3 * self.dynamic_count)
+        if self.bond is not None:
+            bond, nodes = self.bond, self.bond.nodes.numpy()
+            joints = np.zeros((self.volume.node_count, len(bond.rows_host)))
+            columns = np.searchsorted(bond.rows_host, bond.entry_rows_host)
+            joints[nodes[bond.entry_nodes_host], columns] = bond.values.numpy()
+            factor, rows = np.hstack((factor, joints)), np.r_[rows, bond.rows_host]
         product = factor.T @ factor
         for j in range(self.dynamic_count):
             product[3 * j : 3 * j + 3, 3 * j : 3 * j + 3] = 0.0
+        product[3 * self.dynamic_count :, 3 * self.dynamic_count :] = 0.0
         result = np.zeros((self.size, self.size))
-        result[np.ix_(self.rows, self.rows)] = product
+        result[np.ix_(rows, rows)] = product
         return result
 
 

@@ -121,9 +121,16 @@ def _validate_mapping(tet_indices: np.ndarray, particle_to_dynamic: np.ndarray) 
 
 
 def validate_tet_scope(
-    model: Model, *, dynamic_particle_ids: np.ndarray, particle_to_dynamic: np.ndarray, allow_cloth: bool = False
+    model: Model,
+    *,
+    dynamic_particle_ids: np.ndarray,
+    particle_to_dynamic: np.ndarray,
+    allow_cloth: bool = False,
+    bonded: np.ndarray | None = None,
 ) -> None:
-    """Validate material, rest data and lumped mass; collision owns the boundary."""
+    """Validate material, rest data and lumped mass; collision owns the boundary.
+
+    ``bonded`` particles have mass but follow a link (``tet_attachment``) instead of owning unknowns."""
     indices = model.tet_indices.numpy()
     count = _validate_mapping(indices, particle_to_dynamic)
     if not len(indices) or particle_to_dynamic.shape != (model.particle_count,):
@@ -141,7 +148,8 @@ def validate_tet_scope(
     if np.any(mass[referenced] < 0) or np.any(inv_mass[referenced] < 0):
         raise ValueError("tet particle mass must be nonnegative")
     expected = referenced[inv_mass[referenced] > 0]
-    if not np.array_equal(np.sort(dynamic_particle_ids), expected):
+    unknown = expected if bonded is None else expected[~np.isin(expected, bonded)]
+    if not np.array_equal(np.sort(dynamic_particle_ids), unknown):
         raise ValueError("dynamic mapping disagrees with particle_inv_mass")
     if np.any(mass[expected] <= 0) or not np.allclose(mass[expected] * inv_mass[expected], 1, rtol=2e-6, atol=0):
         raise ValueError("dynamic lumped mass and inverse mass must be reciprocal")

@@ -21,6 +21,10 @@ def _skew(v: Any):
     return wp.matrix(0.0, -v[2], v[1], v[2], 0.0, -v[0], -v[1], v[0], 0.0, shape=(3, 3), dtype=type(v[0]))
 
 
+SYMMETRIC_ENTRIES = ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))
+"""Matrix entry of each stored component of a symmetric rate (``_store_symmetric``)."""
+
+
 @wp.func
 def _store_symmetric(a: Any, values: wp.array2d[Any], i: int):
     values[i, 0] = a[0, 0]
@@ -403,6 +407,35 @@ class ArticulationState:
             or np.any(dt * abs(velocity[k.values["joint_type"][k.dof_joint.numpy()] == JointType.REVOLUTE]) >= 1)
         ):
             raise ValueError("Initial angular velocity requires dt * |omega| < 1")
+        self._initial_rates(history, local_qd, dt)
+        wp.launch(
+            _initial_joint_rates,
+            k.joints,
+            [
+                k.types,
+                k.starts,
+                k.angular_start,
+                k.axes,
+                k.gather_q(state),
+                local_qd,
+                history.joint_v,
+                history.joint_omega,
+            ],
+            device=self.device,
+        )
+        wp.launch(
+            _initial_symmetric,
+            k.joints,
+            [history.joint_omega, self.dtype(dt), history.joint_vsym],
+            device=self.device,
+        )
+        k.evaluate_state(state, publish=True)
+        self.bind(state, dt=dt)
+
+    def _initial_rates(self, history, local_qd, dt):
+        """Write the link COM and angular rates of ``local_qd`` at the evaluated pose, with the symmetric part their
+        first step continues."""
+        k = self.kinematics
         wp.launch(
             _initial_link_rates,
             k.bodies,
@@ -419,29 +452,11 @@ class ArticulationState:
             device=self.device,
         )
         wp.launch(
-            _initial_joint_rates,
-            k.joints,
-            [
-                k.types,
-                k.starts,
-                k.angular_start,
-                k.axes,
-                k.gather_q(state),
-                local_qd,
-                history.joint_v,
-                history.joint_omega,
-            ],
+            _initial_symmetric,
+            k.bodies,
+            [history.link_omega, self.dtype(dt), history.link_vsym],
             device=self.device,
         )
-        for prefix, count in (("joint", k.joints), ("link", k.bodies)):
-            wp.launch(
-                _initial_symmetric,
-                count,
-                [getattr(history, prefix + "_omega"), self.dtype(dt), getattr(history, prefix + "_vsym")],
-                device=self.device,
-            )
-        k.evaluate_state(state, publish=True)
-        self.bind(state, dt=dt)
 
     def _initialize_roots(self, state):
         """Initialize native floating-root poses from coordinates before validation reads them."""

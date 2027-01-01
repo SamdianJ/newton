@@ -866,6 +866,51 @@ moving boundaries.
     control._monolithic_tet.target_position.assign(target)
     solver.step(state, state, control, dt=dt)
 
+Tet bodies bonded to links
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``tet_attachment`` bonds vertices of a tet body to an articulation link, such as
+a soft pad to a finger. The option is a list with one entry per link and set of
+vertices:
+
+.. code-block:: python
+
+    solver = SolverMonolithic(
+        model,
+        material_model="smith_log_stabilized",
+        tet_attachment=[{"body": fingertip, "particles": back_face}],
+        ...,
+    )
+    state = model.state()
+    state.joint_q.assign(joint_q)
+    solver.place_attached_tets(state, dt=dt)
+    state = solver.create_state(source=state, dt=dt)
+
+A bonded vertex has no unknowns of its own. Its position follows from the joint
+coordinates in every trial, so the bond is exact and has no stiffness to choose.
+The elastic, inertial, gravity and applied forces on the bonded vertices act on
+the joints; the reaction moves the finger. Build the bonded vertices as ordinary
+vertices with mass, and leave the mass and inertia of the link in the Model
+without the pad, or the pad counts twice.
+
+The offsets of the vertices in the link come from the Model's particle positions
+at the Model's joint coordinates. ``place_attached_tets`` puts the undeformed
+bodies on their links for any other joint coordinates and rates; without it
+``create_state`` and ``reset_state`` raise ``ValueError`` and name the vertex that
+is farthest off. Pass it the ``dt`` of the following steps.
+
+``solver.get_attachment_wrenches(state)`` returns the force [N] and moment [N m]
+of each bonded body on its link in the world frame, about the link's center of
+mass. At rest it is the weight of the body plus the loads on it.
+
+Limits: one tet body can be bonded to one link (a link can carry several bodies);
+the link must belong to an articulation, fixed or floating; the body needs free
+vertices; ``tet_contact``, ``cloth_inputs``, ``cable_inputs`` and the Kim material
+are refused. Bonded bodies cannot touch anything yet: construction raises
+``ValueError`` while a shape has ``ShapeFlags.COLLIDE_PARTICLES``. As with rigid
+bodies, implicit Euler conserves linear momentum but damps rotation with an error
+proportional to the time step.
+
 Contact between tet bodies
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 

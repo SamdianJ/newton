@@ -607,6 +607,7 @@ class ContactObjective:
         box_sample_spacing=None,
         _friction=None,
         _stiffness=None,
+        _bonded=(),
     ):
         self._materials = _materials
         if dtype not in (wp.float64, wp.float32):
@@ -663,7 +664,9 @@ class ContactObjective:
         dynamic = mapping[mapping >= 0]
         if not np.array_equal(np.sort(dynamic), np.arange(len(dynamic))):
             raise ValueError("Particle map must be compact and bijective")
-        if not np.array_equal(mapping >= 0, model.particle_inv_mass.numpy() > 0):
+        free = model.particle_inv_mass.numpy() > 0
+        free[list(_bonded)] = False
+        if not np.array_equal(mapping >= 0, free):
             raise ValueError("Particle map must preserve fixed nodes")
         names = (
             "particle_inv_mass",
